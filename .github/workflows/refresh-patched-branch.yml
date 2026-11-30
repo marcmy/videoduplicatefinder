@@ -391,6 +391,10 @@ jobs:
         env:
           AUDITED_SHA: ${{ steps.security-audit.outputs.sha }}
         run: |
+          set -euo pipefail
+          [[ "$AUDITED_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Missing or invalid audited SHA."; exit 1; }
+          [[ "$(git rev-parse HEAD)" == "$AUDITED_SHA" ]] || { echo "::error::Candidate changed after security audit."; exit 1; }
+          git push origin "$AUDITED_SHA:refs/heads/perf/4.1-native-hwaccel"
 
       - name: Trigger 4.1 performance release
         if: steps.merge.outputs.meaningful_changed == 'true'
