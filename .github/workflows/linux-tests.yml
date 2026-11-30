@@ -41,38 +41,15 @@ jobs:
     # The integration tests need the binding's FFmpeg major (Ubuntu's 6.1 cannot open HEIC); with the
     # shared libraries next to it the native-binding tests run instead of skipping.
     - name: Install shared FFmpeg matching the binding
+      shell: pwsh
       run: |
-        set -euo pipefail
-        binding_major=$(python3 -c "import xml.etree.ElementTree as E; print(E.parse('VDF.Core/VDF.Core.csproj').find('.//PackageReference[@Include=\"FFmpeg.AutoGen\"]').get('Version').split('.')[0])")
-        case "$binding_major" in
-          8)
-            version=8.1
-            native_libraries=(libavcodec.so.62 libavformat.so.62 libavutil.so.60 libswscale.so.9 libswresample.so.6)
-            ;;
-          9)
-            version=9.0
-            native_libraries=(libavcodec.so.63 libavformat.so.63 libavutil.so.61 libswscale.so.10 libswresample.so.7)
-            ;;
-          *)
-            echo "No verified shared FFmpeg fixture for binding major $binding_major" >&2
-            exit 1
-            ;;
-        esac
-        archive="ffmpeg-n$version-latest-linux64-gpl-shared-$version.tar.xz"
-        base=https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest
-        cd "$RUNNER_TEMP"
-        curl --fail --location --retry 3 --retry-delay 2 --silent --show-error -o "$archive" "$base/$archive"
-        curl --fail --location --retry 3 --retry-delay 2 --silent --show-error -o checksums.sha256 "$base/checksums.sha256"
-        grep -E "  $archive\$" checksums.sha256 | sha256sum --check --strict -
-        mkdir -p vdf-ffmpeg-shared
-        tar -xJf "$archive" -C vdf-ffmpeg-shared
-        bin=$(dirname "$(find "$RUNNER_TEMP/vdf-ffmpeg-shared" -type f -name ffmpeg -path '*/bin/*' -print -quit)")
-        test -x "$bin/ffprobe"
-        for lib in "${native_libraries[@]}"; do
-          test -f "$bin/../lib/$lib" || { echo "Shared FFmpeg build is missing $lib"; exit 1; }
-        done
-        echo "$bin" >> "$GITHUB_PATH"
-        echo "VDF_TEST_SHARED_FFMPEG_BIN=$bin" >> "$GITHUB_ENV"
-        "$bin/ffmpeg" -hide_banner -version | sed -n 1p
+        $ErrorActionPreference = 'Stop'
+        . .github/scripts/install-perf-ffmpeg.ps1
+        $project = [xml](Get-Content VDF.Core/VDF.Core.csproj -Raw)
+        $binding = $project.SelectSingleNode("//PackageReference[@Include='FFmpeg.AutoGen']")
+        if (!$binding) { throw 'FFmpeg.AutoGen package reference is missing.' }
+        $bin = Install-PerfFfmpeg -BindingMajor ($binding.GetAttribute('Version').Split('.')[0])
+        $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+        "VDF_TEST_SHARED_FFMPEG_BIN=$bin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
     - name: Run Integration Tests
       run: dotnet test VDF.IntegrationTests/VDF.IntegrationTests.csproj -c Release -v q --logger "console;verbosity=minimal"
