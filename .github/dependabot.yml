@@ -19,6 +19,8 @@ updates:
       day: "thursday"
       time: "18:00"
       timezone: "America/New_York"
+    cooldown:
+      default-days: 7
     # ONNX Runtime 1.24+ no longer ships osx-x86_64 release archives.
     # VDF still targets Intel macOS, and AiComponents downloads those archives
     # directly, so keep the managed wrapper and test runtime on the 1.23.x line.
@@ -37,6 +39,8 @@ updates:
       day: "thursday"
       time: "18:00"
       timezone: "America/New_York"
+    cooldown:
+      default-days: 7
 
   - package-ecosystem: "docker-compose"
     directory: "/"
@@ -45,6 +49,8 @@ updates:
       day: "thursday"
       time: "18:00"
       timezone: "America/New_York"
+    cooldown:
+      default-days: 7
 
   - package-ecosystem: "github-actions"
     directory: "/"
@@ -53,3 +59,5 @@ updates:
       day: "monday"
       time: "06:00"
       timezone: "America/New_York"
+    cooldown:
+      default-days: 7
