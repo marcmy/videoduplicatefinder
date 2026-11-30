@@ -1,0 +1,403 @@
+name: Refresh perf branch
+
+on:
+  workflow_dispatch:
+  workflow_run:
+    workflows:
+      - Sync master from upstream
+    types:
+      - completed
+  # Re-run compatibility reconciliation when the perf-owned refresh machinery changes.
+  # Once this branch is the repository default, this is also the authoritative
+  # workflow_run definition used after each scheduled upstream sync.
+  push:
+    branches:
+      - perf/4.1-native-hwaccel
+    paths:
+      - '.github/scripts/reconcile-perf.py'
+      - '.github/scripts/patch-perf-net11.py'
+      - '.github/scripts/resolve-reviewed-sync-conflicts.py'
+      - '.github/scripts/test_resolve_reviewed_sync_conflicts.py'
+      - '.github/sync-resolutions/**'
+      - '.github/scripts/patch-perf-merge.py'
+      - '.github/scripts/patch-perf-upstream-parity.py'
+      - '.github/scripts/patch-perf-upstream-safety.py'
+      - '.github/scripts/patch-perf-ai-process.py'
+      - '.github/workflows/refresh-patched-branch.yml'
+      - '.github/workflows/sync-master.yml'
+      - 'VDF.Core/FFTools/FfmpegEngine.UpstreamCompat.cs'
+      - 'VDF.Core/FFTools/FfmpegEngine.AiProcessCombined.cs'
+
+permissions:
+  contents: write
+  actions: write
+  pull-requests: write
+
+concurrency:
+  group: refresh-perf-branch
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event_name == 'push' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: windows-latest
+    environment: upstream-sync
+
+    steps:
+      - name: Checkout perf branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: perf/4.1-native-hwaccel
+          fetch-depth: 0
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Test reviewed sync resolutions
+        run: python -m unittest discover -s .github/scripts -p test_resolve_reviewed_sync_conflicts.py -v
+
+      - name: Fetch origin branches
+        run: |
+          git fetch origin master
+          git fetch origin perf/4.1-native-hwaccel
+
+      - name: Merge master and reconcile perf compatibility
+        id: merge
+        shell: bash
+        run: |
+          set -euo pipefail
+          branch='perf/4.1-native-hwaccel'
+          git checkout "$branch"
+          before="$(git rev-parse HEAD)"
+
+          set +e
+          git merge --no-edit --no-commit origin/master
+          merge_status=$?
+          set -e
+
+          # The perf branch owns its workflow definitions. Keep them across upstream
+          # refreshes so master remains only the upstream intake/staging branch.
+          git checkout "$before" -- .github/workflows
+          git add .github/workflows
+
+          if [ "$merge_status" -ne 0 ]; then
+            echo 'Merge reported conflicts. Auto-resolving only known perf-owned boundaries.'
+            conflicted_files="$(git diff --name-only --diff-filter=U)"
+            echo "$conflicted_files"
+
+            if grep -Fxq 'README.md' <<< "$conflicted_files"; then
+              echo 'Keeping origin/master README.md'
+              git checkout --theirs -- README.md
+              git add README.md
+            fi
+
+            # These shells and tests contain no perf acceleration logic; master is authoritative.
+            for file in \
+              'VDF.GUI/ViewModels/MainWindowVM_FfmpegDownloader.cs' \
+              'VDF.Web/Services/FFmpegSetupService.cs' \
+              'VDF.Core.Tests/Utils/PauseTokenSourceTests.cs' \
+              'VDF.Core.Tests/Utils/PeriodicCheckpointTests.cs' \
+              'VDF.GUI.Tests/FolderCountingServiceTests.cs'; do
+              if grep -Fxq "$file" <<< "$conflicted_files"; then
+                echo "Taking origin/master version for $file"
+                git checkout --theirs -- "$file"
+                git add "$file"
+              fi
+            done
+
+            if grep -Fxq 'VDF.Core/FFTools/FfmpegEngine.cs' <<< "$conflicted_files"; then
+              echo 'Keeping perf FfmpegEngine.cs; compatibility partials/reconciliation carry upstream contracts'
+              git checkout --ours -- VDF.Core/FFTools/FfmpegEngine.cs
+              git add VDF.Core/FFTools/FfmpegEngine.cs
+            fi
+
+            if grep -Fxq 'VDF.Core/FFTools/FFmpegNative/VideoStreamDecoder.cs' <<< "$conflicted_files"; then
+              echo 'Keeping perf VideoStreamDecoder.cs; reconciliation carries upstream decoder contracts'
+              git checkout --ours -- VDF.Core/FFTools/FFmpegNative/VideoStreamDecoder.cs
+              git add VDF.Core/FFTools/FFmpegNative/VideoStreamDecoder.cs
+            fi
+
+            # The perf branch intentionally owns FFmpeg native-loader behavior here:
+            # it avoids partial Windows DLL residency and carries additional native
+            # compatibility probes used by the accelerated path. Upstream style/
+            # resolver changes can conflict textually without superseding that logic.
+            if grep -Fxq 'VDF.Core/FFTools/FFmpegNative/FFmpegHelper.cs' <<< "$conflicted_files"; then
+              echo 'Keeping perf FFmpegHelper.cs; perf native-loader semantics are authoritative'
+              git checkout --ours -- VDF.Core/FFTools/FFmpegNative/FFmpegHelper.cs
+              git add VDF.Core/FFTools/FFmpegNative/FFmpegHelper.cs
+            fi
+
+            # Apply only the exact blob pairs and output hashes reviewed for this migration.
+            python .github/scripts/resolve-reviewed-sync-conflicts.py
+
+            remaining_conflicts="$(git diff --name-only --diff-filter=U)"
+            if [ -n "$remaining_conflicts" ]; then
+              echo '::warning::Unresolved source conflicts remain; opening a pull request to resolve them:'
+              echo "$remaining_conflicts"
+              git merge --abort || git reset -q --hard "$before"
+              echo 'conflict=true' >> "$GITHUB_OUTPUT"
+              echo "before=$before" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          if git rev-parse -q --verify MERGE_HEAD >/dev/null; then
+            git commit --no-edit
+          fi
+
+          # Use the single canonical ordering of the focused compatibility patchers.
+          python .github/scripts/reconcile-perf.py
+          git add -A
+
+          # The complete reconciliation layer must be a fixed point. A second pass
+          # changing source means a patcher is duplicating or oscillating behavior.
+          python .github/scripts/reconcile-perf.py
+          if ! git diff --quiet; then
+            echo '::error::Perf reconciliation is not idempotent; the second pass changed source.'
+            git diff --stat
+            git diff
+            exit 1
+          fi
+
+          if ! git diff --cached --quiet; then
+            git commit -m 'perf: reconcile upstream compatibility'
+          fi
+
+          # Explicit dependency-closure guard for the dense-AI compatibility seam.
+          if [ -f VDF.Core/FFTools/FfmpegEngine.DenseAiCompat.cs ] \
+             && grep -q 'AI\.FramePool' VDF.Core/FFTools/FfmpegEngine.DenseAiCompat.cs \
+             && [ ! -f VDF.Core/AI/FramePool.cs ]; then
+            echo '::error file=VDF.Core/FFTools/FfmpegEngine.DenseAiCompat.cs::Dense AI compatibility requires VDF.Core/AI/FramePool.cs, but the dependency is missing.'
+            exit 1
+          fi
+
+          after="$(git rev-parse HEAD)"
+          echo "before=$before" >> "$GITHUB_OUTPUT"
+          echo "after=$after" >> "$GITHUB_OUTPUT"
+
+          if [ "$before" = "$after" ]; then
+            echo 'merge_changed=false' >> "$GITHUB_OUTPUT"
+            echo 'meaningful_changed=false' >> "$GITHUB_OUTPUT"
+            echo 'Perf branch is already current and reconciled.'
+            exit 0
+          fi
+
+          changed_files="$(git diff --name-only "$before" "$after")"
+          meaningful_changes="$(printf '%s\n' "$changed_files" | grep -Ev '^(README\.md|docs/|\.github/workflows/|\.github/scripts/)' || true)"
+
+          {
+            echo 'changed_files<<EOF'
+            echo "$changed_files"
+            echo 'EOF'
+            echo 'meaningful_changes<<EOF'
+            echo "$meaningful_changes"
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
+
+          echo 'merge_changed=true' >> "$GITHUB_OUTPUT"
+          if [ -n "$meaningful_changes" ]; then
+            echo 'meaningful_changed=true' >> "$GITHUB_OUTPUT"
+            echo 'Meaningful changes detected:'
+            echo "$meaningful_changes"
+          else
+            echo 'meaningful_changed=false' >> "$GITHUB_OUTPUT"
+            echo 'Only workflow/docs/refresh machinery changed; release build will not be dispatched.'
+          fi
+
+      - name: Open conflict pull request
+        if: steps.merge.outputs.conflict == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
+          GH_REPO: ${{ github.repository }}
+          FORK_BRANCH: perf/4.1-native-hwaccel
+          BASE_SHA: ${{ steps.merge.outputs.before }}
+          UPSTREAM_REF: origin/master
+          UPSTREAM_NAME: master (synced from 0x90d/videoduplicatefinder)
+          KEEP_FORK_PATHS: .github/workflows
+          PR_NOTE: >-
+            The refresh normally auto-resolves `README.md`, the FFmpeg setup shells and tests (master wins),
+            the reviewed .NET 11 project/hard-link conflicts, and `FfmpegEngine.cs`,
+            `VideoStreamDecoder.cs` and `FFmpegHelper.cs` (perf wins), so those may be listed too.
+            After this PR is merged, run **Refresh perf branch** once so `reconcile-perf.py` and the validation run on the result.
+        # Windows checkouts may convert the script to CRLF, which bash can't run
+        run: |
+          tr -d '\r' < .github/scripts/sync-conflict-pr.sh > "$RUNNER_TEMP/sync-conflict-pr.sh"
+          bash "$RUNNER_TEMP/sync-conflict-pr.sh"
+
+      - name: Audit exact candidate before sync
+        id: security-audit
+        if: steps.merge.outputs.merge_changed == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python -I - <<'PY'
+          import hashlib
+          import io
+          import os
+          from pathlib import Path, PurePosixPath
+          import re
+          import subprocess
+          import sys
+          import tarfile
+          import tempfile
+          import urllib.request
+          import zipfile
+
+          def git(*args):
+              return subprocess.check_output(["git", *args])
+
+          candidate = git("rev-parse", "HEAD").decode("ascii").strip()
+          if not re.fullmatch(r"[0-9a-f]{40}", candidate):
+              raise SystemExit("Expected an exact commit SHA")
+          windows = sys.platform == "win32"
+          asset, digest, executable = (
+              ("zizmor-x86_64-pc-windows-msvc.zip",
+               "4de30371c8a3b483aecbcf0dec1fd6a2b6aae65051ca226b4f6527baac6a8c7a", "zizmor.exe")
+              if windows else
+              ("zizmor-x86_64-unknown-linux-gnu.tar.gz",
+               "d185f726bdaf92df78273217dfdd24ebcd6b0ef48cf3ce776ff5762b6e138c99", "zizmor")
+          )
+          with tempfile.TemporaryDirectory(prefix="zizmor-sync-", dir=os.environ["RUNNER_TEMP"]) as tmp:
+              root = Path(tmp)
+              source = root / "source"
+              source.mkdir()
+              entries = git("ls-tree", "-r", "-z", "--full-tree", candidate)
+              workflows = 0
+              seen = set()
+              for entry in entries.split(b"\0"):
+                  if not entry:
+                      continue
+                  metadata, raw = entry.split(b"\t", 1)
+                  mode, kind, oid = metadata.decode("ascii").split()
+                  path = os.fsdecode(raw)
+                  if path in (".github", ".github/workflows"):
+                      raise SystemExit("Unexpected non-directory workflow path")
+                  workflow = re.fullmatch(r"\.github/workflows/[^/]+\.ya?ml", path)
+                  action = re.search(r"(^|/)action\.ya?ml$", path)
+                  dependabot = re.fullmatch(r"\.github/dependabot\.ya?ml", path)
+                  if not (workflow or action or dependabot):
+                      continue
+                  parts = PurePosixPath(path).parts
+                  if (mode not in ("100644", "100755") or kind != "blob"
+                          or path.startswith("/") or "\\" in path or ":" in path
+                          or any(p in ("", ".", "..") or p.rstrip(" .") != p for p in parts)
+                          or path.casefold() in seen):
+                      raise SystemExit("Unexpected or ambiguous audit input")
+                  seen.add(path.casefold())
+                  target = source.joinpath(*parts)
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  with target.open("xb") as stream:
+                      stream.write(git("cat-file", "blob", oid))
+                  workflows += bool(workflow)
+              if not workflows:
+                  raise SystemExit("Candidate contains no workflow files")
+              url = "https://github.com/zizmorcore/zizmor/releases/download/v1.31.1/" + asset
+              with urllib.request.urlopen(url, timeout=120) as response:
+                  archive = response.read(64 * 1024 * 1024 + 1)
+              if len(archive) > 64 * 1024 * 1024 or hashlib.sha256(archive).hexdigest() != digest:
+                  raise SystemExit("Scanner archive SHA-256 mismatch")
+              # Extract only the reviewed executable, never archive paths.
+              if windows:
+                  with zipfile.ZipFile(io.BytesIO(archive)) as z:
+                      names = [n for n in z.namelist() if n.rsplit("/", 1)[-1] == executable]
+                      if len(names) != 1:
+                          raise SystemExit("Unexpected scanner archive contents")
+                      binary = z.read(names[0])
+              else:
+                  with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as t:
+                      member = t.getmember(executable)
+                      if not member.isfile():
+                          raise SystemExit("Unexpected scanner archive member")
+                      binary = t.extractfile(member).read()
+              scanner = root / executable
+              scanner.write_bytes(binary)
+              scanner.chmod(0o700)
+              subprocess.run([str(scanner), "--no-config", "--no-ignores", "--strict-collection",
+                              "--min-severity", "medium", "--min-confidence", "high",
+                              "--no-progress", str(source)], check=True, cwd=root)
+              if git("rev-parse", "HEAD").decode("ascii").strip() != candidate:
+                  raise SystemExit("Candidate changed during security audit")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write("sha=" + candidate + "\n")
+          print("Security audit passed for " + candidate)
+          PY
+
+      - name: Setup .NET
+        if: steps.merge.outputs.merge_changed == 'true' || github.event_name == 'push'
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: |
+            10.0.x
+            11.0.x
+
+      - name: Validate perf branch
+        if: steps.merge.outputs.merge_changed == 'true' || github.event_name == 'push'
+        shell: bash
+        run: |
+          set -euo pipefail
+          exec > >(tee perf-validation.log) 2>&1
+
+          dotnet build VDF.GUI/VDF.GUI.csproj -c Release -v q
+          dotnet build VDF.CLI/VDF.CLI.csproj -c Release -v q
+          dotnet test VDF.Core.Tests/VDF.Core.Tests.csproj -c Release --logger 'console;verbosity=detailed'
+
+          # GUI contains a few real-time/timer assertions. Retry once before blocking
+          # a correct upstream merge on a transient hosted-runner scheduler stall.
+          if ! dotnet test VDF.GUI.Tests/VDF.GUI.Tests.csproj -c Release -v q --logger 'console;verbosity=minimal'; then
+            echo '::warning::GUI tests failed once during refresh validation; retrying once to distinguish a timing flake from a reproducible failure.'
+            sleep 2
+            dotnet test VDF.GUI.Tests/VDF.GUI.Tests.csproj -c Release -v q --logger 'console;verbosity=minimal'
+          fi
+
+          dotnet test VDF.CLI.Tests/VDF.CLI.Tests.csproj -c Release -v q --logger 'console;verbosity=minimal'
+          dotnet test VDF.GUI.HeadlessTests/VDF.GUI.HeadlessTests.csproj -c Release -v q --logger 'console;verbosity=minimal'
+          dotnet test VDF.Web.Tests/VDF.Web.Tests.csproj -c Release -v q --logger 'console;verbosity=minimal'
+
+      - name: Upload validation failure state
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: perf-validation-state
+          path: |
+            perf-validation.log
+            VDF.Core/ScanEngine.cs
+            .github/scripts/reconcile-perf.py
+            .github/scripts/patch-perf-merge.py
+            .github/scripts/patch-perf-upstream-parity.py
+            .github/scripts/patch-perf-upstream-safety.py
+            .github/scripts/patch-perf-ai-process.py
+          if-no-files-found: ignore
+
+      - name: Verify perf branch did not advance during validation
+        if: steps.merge.outputs.merge_changed == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch origin perf/4.1-native-hwaccel
+          remote_tip="$(git rev-parse origin/perf/4.1-native-hwaccel)"
+          if [ "$remote_tip" != '${{ steps.merge.outputs.before }}' ]; then
+            echo "::error::Perf branch advanced during refresh validation (${{ steps.merge.outputs.before }} -> $remote_tip). Refusing a stale push; rerun refresh against the new tip."
+            exit 1
+          fi
+
+      - name: Push updated perf branch
+        if: steps.merge.outputs.merge_changed == 'true'
+        shell: bash
+        env:
+          AUDITED_SHA: ${{ steps.security-audit.outputs.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$AUDITED_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Missing or invalid audited SHA."; exit 1; }
+          [[ "$(git rev-parse HEAD)" == "$AUDITED_SHA" ]] || { echo "::error::Candidate changed after security audit."; exit 1; }
+          git push origin "$AUDITED_SHA:refs/heads/perf/4.1-native-hwaccel"
+
+      - name: Trigger 4.1 performance release
+        if: steps.merge.outputs.meaningful_changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run releases.yml --ref perf/4.1-native-hwaccel

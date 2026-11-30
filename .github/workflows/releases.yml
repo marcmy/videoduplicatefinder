@@ -2,6 +2,20 @@ name: Build 4.1 performance release
 
 on:
   workflow_dispatch:
+  pull_request:
+    branches:
+      - perf/4.1-native-hwaccel
+    # Expensive performance benchmarks run only for performance-engine changes.
+    # Dependency-only PRs still receive the regular Windows 64-bit build/tests.
+    paths:
+      - 'VDF.Core/FFTools/**'
+      - 'VDF.Core/Settings.cs'
+      - 'VDF.Core/ScanEngine.cs'
+      - 'VDF.Benchmarks/**'
+      - '.github/scripts/perf-regression-gate.ps1'
+      - '.github/scripts/install-perf-ffmpeg.ps1'
+      - '.github/scripts/test-perf-regression-gate.ps1'
+      - '.github/workflows/releases.yml'
   push:
     branches:
       - perf/4.1-native-hwaccel
@@ -9,12 +23,15 @@ on:
       - '.github/workflows/**'
       - 'README.md'
       - 'docs/**'
+      - 'PERF_BRANCH.md'
+      - 'FORK_DIFFERENCES.md'
+      - 'VDF.Benchmarks/README.md'
 
 permissions:
   contents: read
 
 concurrency:
-  group: vdf-4.1-performance-release
+  group: vdf-4.1-performance-release-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -23,6 +40,9 @@ jobs:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
 
       - name: Setup .NET
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
@@ -31,6 +51,10 @@ jobs:
             10.0.x
             11.0.x
 
+      - name: Test performance gate helpers
+        shell: pwsh
+        run: .github/scripts/test-perf-regression-gate.ps1
+
       - name: Verify 4.1 performance engine
         shell: pwsh
         run: |
@@ -38,7 +62,8 @@ jobs:
             'VDF.Core/FFTools/FFmpegNative/Gray32FrameExtractor.cs',
             'VDF.Core/FFTools/FFmpegNative/D3D11GrayByteScaler.cs',
             'VDF.Core/FFTools/FFmpegNative/D3D11VideoProcessorGrayByteScaler.cs',
-            'VDF.Core/ScanEngine.MatchingConcurrency.cs'
+            'VDF.Core/FFTools/FfmpegEngine.UpstreamCompat.cs',
+            'VDF.Core/FFTools/FfmpegEngine.AiProcessCombined.cs'
           )
           foreach ($path in $requiredFiles) {
             if (!(Test-Path -LiteralPath $path -PathType Leaf)) {
@@ -53,17 +78,129 @@ jobs:
             }
           }
 
+          $engine = Get-Content VDF.Core/FFTools/FfmpegEngine.cs -Raw
+          foreach ($marker in @('bool isRgbFrame = settings.Rgb224;', 'TryGetTiledHeifGridFrame(', 'ThrowIfTiledHeifRequiresProcess(')) {
+            if (!$engine.Contains($marker)) {
+              throw "Required perf/upstream compatibility marker is missing from FfmpegEngine.cs: $marker"
+            }
+          }
+
+          $aiCompat = Get-Content VDF.Core/FFTools/FfmpegEngine.AiCompat.cs -Raw
+          foreach ($marker in @('TryGetTiledHeifGridAiRgb224(', 'ThrowIfTiledHeifRequiresProcess(', 'GetGrayAndRgb224CliBounded(')) {
+            if (!$aiCompat.Contains($marker)) {
+              throw "Required AI compatibility/performance marker is missing from FfmpegEngine.AiCompat.cs: $marker"
+            }
+          }
+
+          $combinedAi = Get-Content VDF.Core/FFTools/FfmpegEngine.AiProcessCombined.cs -Raw
+          foreach ($marker in @('GetGrayAndRgb224CliBounded(', 'ContainsH264ReferenceRecoveryWarning(', 'Task.WhenAll(')) {
+            if (!$combinedAi.Contains($marker)) {
+              throw "Required combined AI process marker is missing: $marker"
+            }
+          }
+
       - name: Run Core tests
-        run: dotnet test VDF.Core.Tests/VDF.Core.Tests.csproj -c Release -v q
+        run: dotnet test VDF.Core.Tests/VDF.Core.Tests.csproj -c Release -v q --logger "console;verbosity=minimal"
 
       - name: Run GUI tests
-        run: dotnet test VDF.GUI.Tests/VDF.GUI.Tests.csproj -c Release -v q
+        run: dotnet test VDF.GUI.Tests/VDF.GUI.Tests.csproj -c Release -v q --logger "console;verbosity=minimal"
 
-      - name: Install FFmpeg
-        run: choco install ffmpeg -y --no-progress
+      - name: Install shared FFmpeg matching the binding
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . .github/scripts/install-perf-ffmpeg.ps1
+          $project = [xml](Get-Content VDF.Core/VDF.Core.csproj -Raw)
+          $binding = $project.SelectSingleNode("//PackageReference[@Include='FFmpeg.AutoGen']")
+          if (!$binding) { throw 'FFmpeg.AutoGen package reference is missing.' }
+          $bin = Install-PerfFfmpeg -BindingMajor $binding.GetAttribute('Version').Split('.')[0]
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "VDF_TEST_SHARED_FFMPEG_BIN=$bin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Guard against performance regressions
+        id: performance_regression
+        shell: pwsh
+        run: |
+          & .github/scripts/perf-regression-gate.ps1 `
+            -BaselineRef 'perf/4.1-baseline' `
+            -Modes 'process,native-cpu' `
+            -Iterations 9 `
+            -WarmupIterations 2 `
+            -MaxRegressionPercent 15
+
+      - name: Upload performance regression reports
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: performance-regression-${{ github.run_attempt }}
+          path: artifacts/perf-gate
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Profile full ScanEngine pipeline
+        id: scan_pipeline_profile
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path artifacts/scan-pipeline -Force | Out-Null
+
+          dotnet run -c Release --project VDF.Benchmarks -- `
+            --probe-scan-pipeline `
+            --mode process `
+            --copies-per-codec 2 `
+            --thumbnails 3 `
+            --timeout-minutes 10 `
+            --output artifacts/scan-pipeline/process.json 2>&1 |
+            Tee-Object -FilePath artifacts/scan-pipeline/process.log
+          if ($LASTEXITCODE -ne 0) { throw "Process scan-pipeline probe failed with exit code $LASTEXITCODE" }
+
+          dotnet run -c Release --project VDF.Benchmarks -- `
+            --probe-scan-pipeline `
+            --mode native-cpu `
+            --copies-per-codec 2 `
+            --thumbnails 3 `
+            --timeout-minutes 10 `
+            --output artifacts/scan-pipeline/native-cpu.json 2>&1 |
+            Tee-Object -FilePath artifacts/scan-pipeline/native-cpu.log
+          if ($LASTEXITCODE -ne 0) { throw "Native-CPU scan-pipeline probe failed with exit code $LASTEXITCODE" }
+
+      - name: Upload full-pipeline profiles
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scan-pipeline-profiles-${{ github.run_attempt }}
+          path: artifacts/scan-pipeline
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Run tiled HEIC conformance test
+        shell: pwsh
+        run: |
+          & .github/scripts/fetch-tiled-heic-fixture.ps1 `
+            -Destination artifacts/test-media/C007.heic `
+            -RunTests
 
       - name: Run FFmpeg integration tests
-        run: dotnet test VDF.IntegrationTests/VDF.IntegrationTests.csproj -c Release -v normal
+        id: ffmpeg_integration_tests
+        shell: pwsh
+        run: |
+          Write-Host "ffmpeg: $((Get-Command ffmpeg).Source)"
+          Write-Host "ffprobe: $((Get-Command ffprobe).Source)"
+          Get-ChildItem $env:VDF_TEST_SHARED_FFMPEG_BIN -Filter '*.dll' | Select-Object -ExpandProperty Name
+          dotnet test VDF.IntegrationTests/VDF.IntegrationTests.csproj -c Release -v normal --logger "trx;LogFileName=integration.trx" 2>&1 |
+            Tee-Object -FilePath integration-test.log
+          exit $LASTEXITCODE
+
+      - name: Upload FFmpeg integration failure diagnostics
+        if: ${{ failure() && steps.ffmpeg_integration_tests.outcome == 'failure' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ffmpeg-integration-failure-${{ github.run_attempt }}
+          path: |
+            integration-test.log
+            VDF.IntegrationTests/TestResults/integration.trx
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: Publish Windows x64 GUI Native AOT
         run: dotnet publish VDF.GUI/VDF.GUI.csproj -c Release -v q -p:PublishAot=true -r win-x64 -o outputGUI
@@ -106,9 +243,12 @@ jobs:
     name: Publish 4.1.x GUI release
     needs: build
     runs-on: ubuntu-latest
+    environment: scoop-bucket
+
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref_name == 'perf/4.1-native-hwaccel'
     permissions:
       contents: write
+
     steps:
       - name: Download validated GUI archive
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -128,18 +268,28 @@ jobs:
             exit 1
           fi
 
+      - name: Move rolling 4.1.x tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api --method PATCH \
+            "repos/${GITHUB_REPOSITORY}/git/refs/tags/4.1.x" \
+            -f sha="${GITHUB_SHA}" \
+            -F force=true
+
       - name: Publish fork 4.1.x release
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           token: ${{ github.token }}
           tag_name: 4.1.x
-          target_commitish: ${{ github.sha }}
           files: release-assets/GUI-win-x64.zip
           fail_on_unmatched_files: true
           body: |
             Daily Windows x64 GUI-only Native AOT performance build from perf/4.1-native-hwaccel.
 
-            Includes the upstream 4.1 interface and drive-aware scanner plus native batched FFmpeg extraction, D3D11 gray-byte acceleration, capability-scoped hardware fallback, multi-sample pHash matching, comparer correctness fixes, and reserved CPU headroom during duplicate matching.
+            Includes the upstream 4.1 interface and drive-aware scanner plus native batched FFmpeg extraction, D3D11 gray-byte acceleration, capability-scoped hardware fallback, multi-sample pHash matching, comparer correctness fixes, upstream decoder-safety parity, and combined gray+AI process fallback.
 
             This release intentionally publishes only GUI-win-x64.zip. CLI, Web, bundles, symbols, and the retired full Scoop package are not produced.
 
