@@ -77,10 +77,11 @@ jobs:
           merge_status=$?
           set -e
 
-          # The perf branch owns its workflow definitions. Keep them across upstream
-          # refreshes so master remains only the upstream intake/staging branch.
-          git checkout "$before" -- .github/workflows
-          git add .github/workflows
+          # Perf owns its complete workflow tree and Dependabot policy. Restore
+          # the exact pre-merge versions, including removals of intake-only files.
+          git rm -r -f --ignore-unmatch -- .github/workflows .github/dependabot.yml
+          git checkout "$before" -- .github/workflows .github/dependabot.yml
+          git add -- .github/workflows .github/dependabot.yml
 
           if [ "$merge_status" -ne 0 ]; then
             echo 'Merge reported conflicts. Auto-resolving only known perf-owned boundaries.'
@@ -173,6 +174,11 @@ jobs:
             exit 1
           fi
 
+          if ! git diff --quiet "$before" HEAD -- .github/workflows .github/dependabot.yml; then
+            echo '::error::Fork-owned workflow or Dependabot policy changed during refresh.'
+            exit 1
+          fi
+
           after="$(git rev-parse HEAD)"
           echo "before=$before" >> "$GITHUB_OUTPUT"
           echo "after=$after" >> "$GITHUB_OUTPUT"
@@ -216,7 +222,7 @@ jobs:
           BASE_SHA: ${{ steps.merge.outputs.before }}
           UPSTREAM_REF: origin/master
           UPSTREAM_NAME: master (synced from 0x90d/videoduplicatefinder)
-          KEEP_FORK_PATHS: .github/workflows
+          KEEP_FORK_PATHS: .github/workflows .github/dependabot.yml
           PR_NOTE: >-
             The refresh normally auto-resolves `README.md`, the FFmpeg setup shells and tests (master wins),
             the reviewed .NET 11 project/hard-link conflicts, and `FfmpegEngine.cs`,
