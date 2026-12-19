@@ -41,6 +41,7 @@ jobs:
   sync:
     environment: upstream-sync
     permissions:
+      actions: write
       contents: write
       pull-requests: write
     runs-on: ubuntu-latest
@@ -132,6 +133,33 @@ jobs:
           bash "$RUNNER_TEMP/create-upstream-conflict-pr.sh"
 
       - name: Push master
+        id: publish
         if: steps.merge.outputs.conflict != 'true'
         run: |
+          set -euo pipefail
+          before=$(git rev-parse origin/master)
           git push origin master
+          if [[ $(git rev-parse HEAD) != "$before" ]]; then
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Dispatch post-sync checks
+        if: steps.publish.outputs.changed == 'true'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        with:
+          github-token: ${{ github.token }}
+          script: |
+            const workflows = [{"workflow_id":"supply-chain-audit.yml"}];
+            const results = await Promise.allSettled(workflows.map(workflow =>
+              github.rest.actions.createWorkflowDispatch({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                ref: 'master',
+                ...workflow
+              })
+            ));
+            const failed = results.flatMap((result, index) =>
+              result.status === 'rejected' ? [`${workflows[index].workflow_id}: ${result.reason}`] : []
+            );
+            if (failed.length) core.setFailed(failed.join('; '));
+
