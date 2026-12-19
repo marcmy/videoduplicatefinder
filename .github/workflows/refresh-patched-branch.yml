@@ -306,6 +306,26 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow run releases.yml --ref perf/4.1-native-hwaccel
+      - name: Dispatch post-sync checks
+        if: ${{ !cancelled() && steps.publish.outputs.published_sha != '' }}
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        with:
+          github-token: ${{ github.token }}
+          script: |
+            const workflows = [{"workflow_id":"supply-chain-audit.yml"}];
+            const results = await Promise.allSettled(workflows.map(workflow =>
+              github.rest.actions.createWorkflowDispatch({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                ref: 'perf/4.1-native-hwaccel',
+                ...workflow
+              })
+            ));
+            const failed = results.flatMap((result, index) =>
+              result.status === 'rejected' ? [`${workflows[index].workflow_id}: ${result.reason}`] : []
+            );
+            if (failed.length) core.setFailed(failed.join('; '));
+
 
   audit-synced-workflows:
     name: Audit synced GitHub Actions
