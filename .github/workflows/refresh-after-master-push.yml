@@ -1,0 +1,31 @@
+name: Refresh perf branch after master push
+
+# Scheduled Sync master already invokes the refresh through workflow_run.
+# Human pushes (including GitHub's Sync fork button) need the same handoff.
+on:
+  push:
+    branches: [master]
+    paths-ignore:
+      - '.github/workflows/**'
+
+permissions: {}
+
+jobs:
+  refresh:
+    if: github.repository == 'marcmy/videoduplicatefinder'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch perf branch reconciliation
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        with:
+          github-token: ${{ github.token }}
+          script: |
+            await github.rest.actions.createWorkflowDispatch({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              workflow_id: 'refresh-patched-branch.yml',
+              ref: 'perf/4.1-native-hwaccel'
+            });
