@@ -5,15 +5,45 @@ on:
   schedule:
     - cron: "11 */6 * * *"
 
-permissions:
-  contents: write
+permissions: {}
 
 concurrency:
   group: sync-master
   cancel-in-progress: false
 
 jobs:
+  sync-labels:
+    name: Sync upstream labels
+    if: github.repository == 'marcmy/videoduplicatefinder'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Clone missing upstream labels
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          upstream=$(gh api "repos/$GITHUB_REPOSITORY" --jq '.parent.full_name // empty')
+          if [[ -z "$upstream" ]]; then
+            echo "No upstream repository found; skipping label sync."
+            exit 0
+          fi
+          echo "Syncing labels from $upstream"
+          if ! gh label clone "$upstream" --repo "$GITHUB_REPOSITORY"; then
+            echo "::warning::Upstream label sync failed; the code sync can continue."
+            exit 1
+          fi
+
   sync:
+    environment: upstream-sync
+    permissions:
+      actions: write
+      contents: write
+      pull-requests: write
     runs-on: ubuntu-latest
 
     steps:
@@ -36,6 +66,7 @@ jobs:
           git fetch upstream
 
       - name: Merge upstream/master into master
+        id: merge
         shell: bash
         run: |
           set -euo pipefail
@@ -47,20 +78,33 @@ jobs:
           merge_status=$?
           set -e
 
-          # This fork owns its workflow definitions. Restore the exact pre-merge
-          # workflow tree even when upstream adds, removes, or cleanly changes files.
-          git rm -r -f --ignore-unmatch .github/workflows
-          git checkout "$before" -- .github/workflows
-          git add .github/workflows
+          # Preserve the fork's automation and dependency update settings.
+          fork_paths=(.github/workflows .github/actions .github/scripts .github/dependabot.yml)
+          for path in "${fork_paths[@]}"; do
+            git rm -r -q -f --ignore-unmatch -- "$path"
+            if git cat-file -e "$before:$path" 2>/dev/null; then
+              git checkout "$before" -- "$path"
+            fi
+          done
+
+          # Upstream removed this old misplaced Docker workflow. It is outside
+          # .github/workflows and still targets a retired perf branch, so accept
+          # the upstream deletion instead of treating it as a source conflict.
+          if git diff --name-only --diff-filter=U -- .github/docker.yml | grep -qx '.github/docker.yml'; then
+            if ! git cat-file -e upstream/master:.github/docker.yml 2>/dev/null; then
+              git rm -f .github/docker.yml
+            fi
+          fi
 
           if [ "$merge_status" -ne 0 ]; then
             echo "Merge reported conflicts. Fork-owned workflows were restored; checking for remaining source conflicts."
             remaining_conflicts="$(git diff --name-only --diff-filter=U)"
 
             if [ -n "$remaining_conflicts" ]; then
-              echo "Unresolved non-workflow conflicts remain:"
+              echo "::notice::Upstream merge conflicts require review."
               echo "$remaining_conflicts"
-              exit 1
+              echo "conflict=true" >> "$GITHUB_OUTPUT"
+              exit 0
             fi
           fi
 
@@ -74,5 +118,48 @@ jobs:
             exit 1
           fi
 
+      - name: Open upstream conflict pull request
+        if: steps.merge.outputs.conflict == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
+          GH_REPO: ${{ github.repository }}
+          FORK_BRANCH: master
+          UPSTREAM_REF: upstream/master
+          UPSTREAM_NAME: 0x90d/videoduplicatefinder@master
+        run: |
+          set -euo pipefail
+          git show "$GITHUB_SHA:.github/scripts/create-upstream-conflict-pr.sh" > "$RUNNER_TEMP/create-upstream-conflict-pr.sh"
+          bash "$RUNNER_TEMP/create-upstream-conflict-pr.sh"
+
       - name: Push master
-        run: git push origin master
+        id: publish
+        if: steps.merge.outputs.conflict != 'true'
+        run: |
+          set -euo pipefail
+          before=$(git rev-parse origin/master)
+          git push origin master
+          if [[ $(git rev-parse HEAD) != "$before" ]]; then
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Dispatch post-sync checks
+        if: steps.publish.outputs.changed == 'true'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        with:
+          github-token: ${{ github.token }}
+          script: |
+            const workflows = [{"workflow_id":"supply-chain-audit.yml"}];
+            const results = await Promise.allSettled(workflows.map(workflow =>
+              github.rest.actions.createWorkflowDispatch({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                ref: 'master',
+                ...workflow
+              })
+            ));
+            const failed = results.flatMap((result, index) =>
+              result.status === 'rejected' ? [`${workflows[index].workflow_id}: ${result.reason}`] : []
+            );
+            if (failed.length) core.setFailed(failed.join('; '));
+
