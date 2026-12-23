@@ -39,6 +39,7 @@ public static class HeadlessEntryPoint {
 			.WithInterFont()
 			.With(new Avalonia.Media.FontManagerOptions { DefaultFamilyName = "fonts:Inter#Inter" })
 			.UseSkia()
+			.With(Program.FontOptions)
 			.UseHeadless(new AvaloniaHeadlessPlatformOptions { UseHeadlessDrawing = false })
 			.UseReactiveUI(_ => { });
 }
