@@ -64,12 +64,17 @@ namespace VDF.Core {
 
 		void BackfillTrackLanguages() =>
 			BackfillTrackLanguages(
-				// A path-only key: new FileEntry(path) stats the file, which throws for a result
-				// whose file is gone (a remembered deleted file, or one removed mid-scan) and
-				// aborted the whole compare at its very end. FileEntry equality is by path.
-				path => DatabaseUtils.Database.TryGetValue(new FileEntry { _Path = path }, out var entry) ? entry : null,
+				FindDatabaseEntry,
 				path => FFProbeEngine.GetMediaInfo(path, Settings.ExtendedFFToolsLogging),
 				cancelationTokenSource.Token);
+
+		/// <summary>
+		/// The database entry for a result path, matched by path alone. new FileEntry(path) reads the
+		/// file's size, which throws for a result whose file was moved or deleted during the scan,
+		/// and that aborted the whole scan at its very end.
+		/// </summary>
+		internal static FileEntry? FindDatabaseEntry(string path) =>
+			DatabaseUtils.Database.TryGetValue(new FileEntry { _Path = path }, out var entry) ? entry : null;
 
 		/// <summary>
 		/// Re-probes the result videos whose cached media info predates track languages and

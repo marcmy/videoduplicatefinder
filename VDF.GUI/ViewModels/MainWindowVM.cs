@@ -1809,8 +1809,8 @@ Non-Windows setup:
 			Scanner.Settings.CustomDatabaseFolder = SettingsFile.Instance.CustomDatabaseFolder;
 			Scanner.Settings.DatabaseCheckpointIntervalMinutes = SettingsFile.Instance.DatabaseCheckpointIntervalMinutes;
 			Scanner.Settings.KeepPartialResultsOnStop = SettingsFile.Instance.ShowPartialResultsOnStop;
-			SettingsFile.Instance.LanguageCode = App.Lang.CurrentLanguage;
-			Scanner.Settings.LanguageCode = SettingsFile.Instance.LanguageCode;
+			// The language on screen, not the one in the settings: a new choice applies after a restart.
+			Scanner.Settings.LanguageCode = App.Lang.CurrentLanguage;
 			Scanner.Settings.IncludeNonExistingFiles = SettingsFile.Instance.IncludeNonExistingFiles;
 			Scanner.Settings.RememberDeletedContent = SettingsFile.Instance.RememberDeletedContent;
 			Scanner.Settings.FilterByFilePathContains = SettingsFile.Instance.FilterByFilePathContains;

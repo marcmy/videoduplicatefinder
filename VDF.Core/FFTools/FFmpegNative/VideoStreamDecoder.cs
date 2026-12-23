@@ -46,10 +46,12 @@ namespace VDF.Core.FFTools.FFmpegNative {
 		private AVFrame* _pReceivedFrame;
 		private readonly int _streamIndex;
 		private readonly AVIOInterruptCB_callback _interruptCbDelegate;
-		private readonly int _timeoutMs;
+		private readonly long _timeoutTicks;
+		private readonly long _positionTimeoutTicks;
+		private long _positionDeadlineTicks = long.MaxValue;
 		private long _deadlineTicks;
 
-		public VideoStreamDecoder(string url, AVHWDeviceType HWDeviceType = AVHWDeviceType.AV_HWDEVICE_TYPE_NONE, int timeoutMs = 15_000) {
+		public VideoStreamDecoder(string url, AVHWDeviceType HWDeviceType = AVHWDeviceType.AV_HWDEVICE_TYPE_NONE, int timeoutMs = 15_000, int positionTimeoutMs = 60_000) {
 			_pFormatContext = ffmpeg.avformat_alloc_context();
 			if (_pFormatContext == null)
 				throw new FFInvalidExitCodeException("Failed to allocate AVFormatContext.");
@@ -57,7 +59,9 @@ namespace VDF.Core.FFTools.FFmpegNative {
 			// Set up an interrupt callback so FFmpeg aborts blocking I/O when the
 			// timeout expires.  This lets Dispose() run normally and release the
 			// file handle — unlike killing a thread, which would leak it.
-			_timeoutMs = timeoutMs;
+			// A stall budget per I/O operation, with a separate upper bound per position.
+			_timeoutTicks = (long)(timeoutMs / 1000.0 * Stopwatch.Frequency);
+			_positionTimeoutTicks = (long)(positionTimeoutMs / 1000.0 * Stopwatch.Frequency);
 			_interruptCbDelegate = _ => Stopwatch.GetTimestamp() > _deadlineTicks ? 1 : 0;
 			_pFormatContext->interrupt_callback = new AVIOInterruptCB { callback = _interruptCbDelegate };
 
@@ -78,6 +82,11 @@ namespace VDF.Core.FFTools.FFmpegNative {
 
 			_streamIndex = ffmpeg.av_find_best_stream(_pFormatContext,
 				AVMediaType.AVMEDIA_TYPE_VIDEO, -1, -1, &codec, 0).ThrowExceptionIfError("av_find_best_stream(video)");
+			// Skip streams we never decode at the demuxer level.
+			for (int i = 0; i < (int)_pFormatContext->nb_streams; i++) {
+				if (i != _streamIndex)
+					_pFormatContext->streams[i]->discard = AVDiscard.AVDISCARD_ALL;
+			}
 			_pCodecContext = ffmpeg.avcodec_alloc_context3(codec);
 			if (_pCodecContext == null)
 				throw new FFInvalidExitCodeException("Failed to allocate AVCodecContext.");
@@ -274,8 +283,30 @@ namespace VDF.Core.FFTools.FFmpegNative {
 		internal AVRational StreamSampleAspectRatio => _pFormatContext->streams[_streamIndex]->sample_aspect_ratio;
 		public bool HasStreamGroups => _pFormatContext != null && _pFormatContext->nb_stream_groups > 0;
 
+		internal enum SendPacketAction { Sent, RetryAfterDrain, SkipCorruptPacket, Error }
+
+		/// <summary>
+		/// Classifies an <c>avcodec_send_packet</c> return code so <see cref="TryDecodeFrame"/>
+		/// drains buffered frames on <c>EAGAIN</c> and retries the packet instead of throwing.
+		/// </summary>
+		internal static SendPacketAction ClassifySendPacketResult(int sendErr) {
+			if (sendErr >= 0)
+				return SendPacketAction.Sent;
+			if (sendErr == ffmpeg.AVERROR(ffmpeg.EAGAIN))
+				return SendPacketAction.RetryAfterDrain;
+			if (sendErr == ffmpeg.AVERROR_INVALIDDATA || sendErr == ffmpeg.AVERROR(ffmpeg.EINVAL))
+				return SendPacketAction.SkipCorruptPacket;
+			return SendPacketAction.Error;
+		}
+
+
+		void CheckPositionTimeout() {
+			if (Stopwatch.GetTimestamp() > _positionDeadlineTicks)
+				ffmpeg.AVERROR_EXIT.ThrowExceptionIfError();
+		}
+
 		void ResetTimeout() {
-			_deadlineTicks = Stopwatch.GetTimestamp() + (long)(_timeoutMs / 1000.0 * Stopwatch.Frequency);
+			_deadlineTicks = Math.Min(Stopwatch.GetTimestamp() + _timeoutTicks, _positionDeadlineTicks);
 		}
 
 		long ToStreamPts(TimeSpan position) {
@@ -436,6 +467,19 @@ namespace VDF.Core.FFTools.FFmpegNative {
 		}
 
 		internal bool TryDecodeFrame(out AVFrame frame, TimeSpan position, out DecodedFrameTiming timing, FrameTransferMode transferMode) {
+			_positionDeadlineTicks = Stopwatch.GetTimestamp() + _positionTimeoutTicks;
+			ResetTimeout();
+			try {
+				return TryDecodeFrameAtPosition(out frame, position, out timing, transferMode);
+			}
+			finally {
+				ffmpeg.av_packet_unref(_pPacket);
+				_positionDeadlineTicks = long.MaxValue;
+				ResetTimeout();
+			}
+		}
+
+		bool TryDecodeFrameAtPosition(out AVFrame frame, TimeSpan position, out DecodedFrameTiming timing, FrameTransferMode transferMode) {
 			ffmpeg.av_frame_unref(_pFrame);
 			ffmpeg.av_frame_unref(_pReceivedFrame);
 			timing = new DecodedFrameTiming(0, 0, 0, 0);
@@ -471,19 +515,20 @@ namespace VDF.Core.FFTools.FFmpegNative {
 			// _pPacket holds a packet the decoder refused with EAGAIN; resend it once the
 			// pending output has been drained (defensive: draining first should prevent it).
 			bool packetPending = false;
+			bool demuxExhausted = false;
 			for (int iter = 0; iter < maxIterations; iter++) {
+				CheckPositionTimeout();
 				if (!draining && needInput) {
-					if (!packetPending) {
+					if (!packetPending && !demuxExhausted) {
 						int error;
 						while (true) {
+							CheckPositionTimeout();
 							ffmpeg.av_packet_unref(_pPacket);
 							ResetTimeout();
 							error = ffmpeg.av_read_frame(_pFormatContext, _pPacket);
 							if (error == ffmpeg.AVERROR_EOF) {
 								ffmpeg.av_packet_unref(_pPacket);
-								ResetTimeout();
-								ffmpeg.avcodec_send_packet(_pCodecContext, null).ThrowExceptionIfError("avcodec_send_packet(NULL) while draining single frame");
-								draining = true;
+								demuxExhausted = true;
 								break;
 							}
 							if (error == ffmpeg.AVERROR_INVALIDDATA) {
@@ -499,18 +544,30 @@ namespace VDF.Core.FFTools.FFmpegNative {
 						}
 					}
 
-					if (!draining) {
+					if (demuxExhausted) {
+						ResetTimeout();
+						int flushErr = ffmpeg.avcodec_send_packet(_pCodecContext, null);
+						if (flushErr == ffmpeg.AVERROR(ffmpeg.EAGAIN))
+							needInput = false; // Receive pending output before retrying the null packet.
+						else {
+							if (flushErr != ffmpeg.AVERROR_EOF)
+								flushErr.ThrowExceptionIfError("avcodec_send_packet(NULL) while draining single frame");
+							draining = true;
+						}
+					}
+					else {
 						ApplySkipPolicyForPacket(targetPts);
 						ResetTimeout();
 						int sendErr = ffmpeg.avcodec_send_packet(_pCodecContext, _pPacket);
-						if (sendErr == ffmpeg.AVERROR(ffmpeg.EAGAIN)) {
+						var sendAction = ClassifySendPacketResult(sendErr);
+						if (sendAction == SendPacketAction.RetryAfterDrain) {
 							packetPending = true;
 							needInput = false;
 						}
 						else {
 							packetPending = false;
 							ffmpeg.av_packet_unref(_pPacket);
-							if (sendErr == ffmpeg.AVERROR_INVALIDDATA || sendErr == ffmpeg.AVERROR(ffmpeg.EINVAL)) {
+							if (sendAction == SendPacketAction.SkipCorruptPacket) {
 								if (++badPacketCount > maxBadPackets) {
 									frame = *_pFrame;
 									timing = new DecodedFrameTiming(seekMs, decodeSw.ElapsedMilliseconds, 0, 0);
@@ -566,8 +623,6 @@ namespace VDF.Core.FFTools.FFmpegNative {
 				// More output may be ready from the same packet: keep receiving first.
 				needInput = false;
 			}
-			if (packetPending)
-				ffmpeg.av_packet_unref(_pPacket);
 
 			long decodeMs = decodeSw.ElapsedMilliseconds;
 			if (!foundTargetFrame) {
