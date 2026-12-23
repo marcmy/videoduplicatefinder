@@ -222,6 +222,7 @@ namespace VDF.Core {
 				else {
 					var gray = new byte[]?[positions.Count];
 					bool complete = entry.mediaInfo != null;
+					entry.SnapCachedPositionKeys(positions, Settings.MaxSamplingDurationSeconds);
 					for (int j = 0; complete && j < positions.Count; j++) {
 						double idx = entry.GetGrayBytesIndex(positions[j], Settings.MaxSamplingDurationSeconds);
 						if (!entry.grayBytes.TryGetValue(idx, out byte[]? data) || data == null)
@@ -382,7 +383,6 @@ namespace VDF.Core {
 			// ── Hard link gate ──────────────────────────────────────────────
 			if (isDuplicate && Settings.ExcludeHardLinks &&
 				a.FileSize == b.FileSize &&
-				(a.IsImage || a.mediaInfo!.Duration == b.mediaInfo!.Duration) &&
 				HardLinkUtils.AreSameFile(a.Path, b.Path)) {
 				sb.AppendLine("--- Hard link check ---");
 				sb.AppendLine("FAIL — both paths are hard links to the same data on disk and 'exclude hard links' is enabled.");

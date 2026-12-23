@@ -299,14 +299,11 @@ namespace VDF.GUI.ViewModels {
 
 		internal static string FormatCheckedSummary(int checkedCount, int groupCount, string pluralFormat, string singleGroupFormat) =>
 			string.Format(groupCount == 1 ? singleGroupFormat : pluralFormat, checkedCount, groupCount);
-		long _DuplicatesCheckedSizeInternal;
-		long DuplicatesCheckedSizeInternal {
-			get => _DuplicatesCheckedSizeInternal;
-			set {
-				_DuplicatesCheckedSizeInternal = value;
-				this.RaisePropertyChanged(nameof(DuplicatesCheckedSize));
-			}
-		}
+		// Space to be freed by the checked entries. A hard-linked file counts once, and only while
+		// every one of its links is checked: deleting some names of a file frees nothing.
+		readonly CheckedSizeTracker checkedSizeTracker = new();
+		internal long DuplicatesCheckedSizeInternal => checkedSizeTracker.Total;
+		void RaiseCheckedSizeChanged() => this.RaisePropertyChanged(nameof(DuplicatesCheckedSize));
 		public string DuplicatesCheckedSize => Bidi.Isolate(DuplicatesCheckedSizeInternal.BytesToString());
 		// SizeLong is -1 when the file no longer exists on disk; don't let those
 		// items distort the checked-size total.
@@ -429,7 +426,7 @@ namespace VDF.GUI.ViewModels {
 			catch { Utils.ThumbCacheHelpers.Provider = null; }
 
 			try {
-				File.Delete(Path.Combine(CoreUtils.CurrentFolder, "log.txt"));
+				File.Delete(Logger.LogFilePath);
 			}
 			catch { }
 			Logger.Instance.LogEntryAdded += Instance_LogEntryAdded;
@@ -478,7 +475,8 @@ namespace VDF.GUI.ViewModels {
 					item.PropertyChanged -= DuplicateItemVM_PropertyChanged;
 					if (((DuplicateItemVM)item).Checked) {
 						DuplicatesCheckedCounter--;
-						DuplicatesCheckedSizeInternal -= CheckedSizeOf((DuplicateItemVM)item);
+						checkedSizeTracker.Remove((DuplicateItemVM)item);
+						RaiseCheckedSizeChanged();
 						AdjustCheckedGroupIndex((DuplicateItemVM)item, -1);
 					}
 				}
@@ -490,14 +488,16 @@ namespace VDF.GUI.ViewModels {
 					// so the counters and the per-group index stay accurate.
 					if (((DuplicateItemVM)item).Checked) {
 						DuplicatesCheckedCounter++;
-						DuplicatesCheckedSizeInternal += CheckedSizeOf((DuplicateItemVM)item);
+						checkedSizeTracker.Add((DuplicateItemVM)item);
+						RaiseCheckedSizeChanged();
 						AdjustCheckedGroupIndex((DuplicateItemVM)item, +1);
 					}
 				}
 			}
 			if (e.Action == NotifyCollectionChangedAction.Reset) {
 				DuplicatesCheckedCounter = 0;
-				DuplicatesCheckedSizeInternal = 0;
+				checkedSizeTracker.Clear();
+				RaiseCheckedSizeChanged();
 				checkedCountByGroup.Clear();
 				selectionUndoStack.Clear();
 			}
@@ -514,7 +514,6 @@ namespace VDF.GUI.ViewModels {
 		internal void AddDuplicatesInBulk(IEnumerable<DuplicateItemVM> items) {
 			Duplicates.CollectionChanged -= Duplicates_CollectionChanged;
 			int addedChecked = 0;
-			long addedCheckedSize = 0;
 			try {
 				foreach (var item in items) {
 					item.PropertyChanged += DuplicateItemVM_PropertyChanged;
@@ -523,7 +522,7 @@ namespace VDF.GUI.ViewModels {
 					// so the counters and the per-group index stay accurate.
 					if (item.Checked) {
 						addedChecked++;
-						addedCheckedSize += CheckedSizeOf(item);
+						checkedSizeTracker.Add(item);
 						checkedCountByGroup.TryGetValue(item.ItemInfo.GroupId, out int count);
 						checkedCountByGroup[item.ItemInfo.GroupId] = count + 1;
 					}
@@ -534,7 +533,7 @@ namespace VDF.GUI.ViewModels {
 			}
 			if (addedChecked > 0) {
 				DuplicatesCheckedCounter += addedChecked;
-				DuplicatesCheckedSizeInternal += addedCheckedSize;
+				RaiseCheckedSizeChanged();
 			}
 			RaiseScannerStateChanged();
 		}
@@ -544,19 +543,22 @@ namespace VDF.GUI.ViewModels {
 			RecordCheckedChangeForUndo((DuplicateItemVM)sender);
 			if (((DuplicateItemVM)sender).Checked) {
 				DuplicatesCheckedCounter++;
-				DuplicatesCheckedSizeInternal += CheckedSizeOf((DuplicateItemVM)sender);
+				checkedSizeTracker.Add((DuplicateItemVM)sender);
+				RaiseCheckedSizeChanged();
 				AdjustCheckedGroupIndex((DuplicateItemVM)sender, +1);
 			}
 			else {
 				DuplicatesCheckedCounter--;
-				DuplicatesCheckedSizeInternal -= CheckedSizeOf((DuplicateItemVM)sender);
+				checkedSizeTracker.Remove((DuplicateItemVM)sender);
+				RaiseCheckedSizeChanged();
 				AdjustCheckedGroupIndex((DuplicateItemVM)sender, -1);
 			}
 		}
 
 		public async void Thumbnails_ValueChanged(object? sender, NumericUpDownValueChangedEventArgs e) {
 			var (isReadyToCompare, showWarning) = EvaluateThumbnailCountChange(
-				IsGathered, Scanner.Settings.ThumbnailCount, e.NewValue, ApplicationHelpers.MainWindowDataContext.IsReadyToCompare);
+				IsGathered, Scanner.GatheredThumbnailCount, Scanner.GatheredSampleLayout == SamplePositionLayout.Nested,
+				e.NewValue, ApplicationHelpers.MainWindowDataContext.IsReadyToCompare);
 			// The flag must flip BEFORE the dialog await: it used to be reset only after
 			// the box was dismissed, so every further arrow click made in the meantime
 			// still saw wasReady == true and stacked another box on top (2026-07-17
@@ -567,14 +569,16 @@ namespace VDF.GUI.ViewModels {
 		}
 
 		/// <summary>
-		/// Thumbnail-count change vs. quick-rescan readiness: changing the count away
-		/// from what the last scan used forces a full scan (warn once); changing it back
-		/// restores quick-rescan readiness silently. Callers must apply the flag before
+		/// Thumbnail-count change vs. quick-rescan readiness. The scanned count is always
+		/// ready; with the nested sample layout so is any lower count (its positions are a
+		/// subset of what was sampled). Anything else forces a full scan (warn once), and
+		/// changing back restores readiness silently. Callers must apply the flag before
 		/// showing the warning dialog.
 		/// </summary>
 		internal static (bool IsReadyToCompare, bool ShowWarning) EvaluateThumbnailCountChange(
-				bool isGathered, int engineThumbnailCount, decimal? newValue, bool wasReadyToCompare) {
-			bool ready = isGathered && engineThumbnailCount == newValue;
+				bool isGathered, int gatheredThumbnailCount, bool nestedLayout, decimal? newValue, bool wasReadyToCompare) {
+			bool ready = isGathered && newValue >= 1 &&
+				(newValue == gatheredThumbnailCount || (nestedLayout && newValue <= gatheredThumbnailCount));
 			return (ready, !ready && wasReadyToCompare);
 		}
 
@@ -732,6 +736,7 @@ namespace VDF.GUI.ViewModels {
 			Dispatcher.UIThread.InvokeAsync(() => {
 				IsScanning = false;
 				IsBusy = false;
+				IsStoppingWithResults = false;
 				IsReadyToCompare = false;
 				IsGathered = false;
 				scheduledScanInProgress = false;
@@ -742,6 +747,7 @@ namespace VDF.GUI.ViewModels {
 			Dispatcher.UIThread.InvokeAsync(() => {
 				IsScanning = false;
 				IsBusy = false;
+				IsStoppingWithResults = false;
 				IsReadyToCompare = true;
 				IsGathered = true;
 				RemainingTime = TimeSpan.Zero.Format();
@@ -749,6 +755,8 @@ namespace VDF.GUI.ViewModels {
 				ScanDrives.Clear();
 				var completedScheduledScan = scheduledScanInProgress;
 				scheduledScanInProgress = false;
+				// Stopped by the user and finished with what it had (ShowPartialResultsOnStop).
+				bool partial = Scanner.ResultsArePartial;
 
 				var blacklistedGids = ComputeBlacklistedGroupIds(
 					Scanner.Duplicates.Select(d => (d.GroupId, d.Path)));
@@ -759,7 +767,9 @@ namespace VDF.GUI.ViewModels {
 
 				// A completed scan that matched nothing drops back to the Setup screen; flag
 				// it so the screen shows a "no duplicates found" notice instead of looking
-				// identical to the never-scanned state.
+				// identical to the never-scanned state. Set the partial flag first: it picks
+				// the notice's wording ("none found yet" instead of "none found").
+				LastScanWasPartial = partial;
 				ShowNoDuplicatesNotice = SetupNotice.ShowAfterScanDone(Duplicates.Count);
 
 				if (SettingsFile.Instance.GeneratePreviewThumbnails) {
@@ -772,7 +782,13 @@ namespace VDF.GUI.ViewModels {
 				RebuildSearchPathIndex();
 				RefreshGroupStats();
 
-				if (SettingsFile.Instance.AutoApplySelectionPresetEnabled &&
+				// Nothing is checked for deletion automatically on partial results: a stop can
+				// land before the groups are validated, so a group may still hold a file that
+				// only chains to the others through a third one.
+				if (partial && (SettingsFile.Instance.AutoApplySelectionPresetEnabled
+						|| (SettingsFile.Instance.RememberDeletedContent && SettingsFile.Instance.AutoCheckDeletedContentMatches)))
+					Logger.Instance.Info("Scan was stopped early: automatic selection skipped for these partial results.");
+				else if (SettingsFile.Instance.AutoApplySelectionPresetEnabled &&
 					!string.IsNullOrEmpty(SettingsFile.Instance.AutoApplySelectionPreset)) {
 					var preset = SettingsFile.Instance.CustomSelectionPresets
 						.FirstOrDefault(p => p.Name == SettingsFile.Instance.AutoApplySelectionPreset);
@@ -785,10 +801,15 @@ namespace VDF.GUI.ViewModels {
 					}
 				}
 
-				if (SettingsFile.Instance.RememberDeletedContent && SettingsFile.Instance.AutoCheckDeletedContentMatches)
+				if (!partial && SettingsFile.Instance.RememberDeletedContent && SettingsFile.Instance.AutoCheckDeletedContentMatches)
 					AutoCheckTombstoneMatches();
 
 				AnnounceScanDone();
+
+				// A stopped scan ended because the user was there to stop it: no "scan
+				// complete" pop-up or desktop notification for something that did not complete.
+				if (partial)
+					return;
 
 				if (completedScheduledScan && SettingsFile.Instance.NotifyOnScheduledScanComplete) {
 					_ = MessageBoxService.Show(App.Lang["Message.ScheduledScanCompleted"]);
@@ -829,21 +850,34 @@ namespace VDF.GUI.ViewModels {
 			int groupCount = 0;
 			long totalSize = 0;
 			long savings = 0;
+			// Hard links of one file are one file on disk: its size counts once, in the totals
+			// and in each group's savings (keeping one name of it keeps all of the data).
+			var countedLinkSets = new HashSet<int>();
 			foreach (var group in Duplicates.GroupBy(x => x.ItemInfo.GroupId)) {
 				groupCount++;
 				long groupTotal = 0;
 				long largest = 0;
+				HashSet<int>? groupLinkSets = null;
 				foreach (var item in group) {
 					long size = Math.Max(0, item.ItemInfo.SizeLong);
+					int linkSet = item.ItemInfo.HardLinkSetId;
+					if (linkSet != 0) {
+						if (countedLinkSets.Add(linkSet))
+							totalSize += size;
+						if (!(groupLinkSets ??= new()).Add(linkSet))
+							continue;
+					}
+					else
+						totalSize += size;
 					groupTotal += size;
 					if (size > largest) largest = size;
 				}
-				totalSize += groupTotal;
 				savings += groupTotal - largest;
 			}
 			TotalDuplicatesSize = Bidi.Isolate(totalSize.BytesToString());
 			TotalDuplicateGroups = groupCount;
 			PotentialSavings = Bidi.Isolate(savings.BytesToString());
+			RefreshHardLinkDisplay();
 		}
 
 		DuplicateItemVM? GetSelectedDuplicateItem() =>
@@ -1152,7 +1186,14 @@ namespace VDF.GUI.ViewModels {
 				Utils.ThumbCacheHelpers.SetActiveProvider(Utils.ThumbPack.Open(TempDirectory.Path));
 
 				Duplicates.Clear();
+				LastScanWasPartial = false; // imported results carry no "stopped early" state
 				AddDuplicatesInBulk(items);
+				// Saved results may come from an older VDF, from a scan run with the setting off,
+				// or from before links were added or removed on disk: read the link sets again.
+				// With the setting off this clears any tags the file carried.
+				await ResolveHardLinksAsync(onlyTagged: false);
+				if (SettingsFile.Instance.ExcludeHardLinks)
+					DropSingletonGroups();
 
 				BuildActiveResultsView();
 				RefreshGroupStats();
@@ -1674,6 +1715,8 @@ Non-Windows setup:
 
 			Duplicates.Clear();
 			ShowNoDuplicatesNotice = false;
+			LastScanWasPartial = false;
+			IsStoppingWithResults = false;
 
 			// Folder counting is informational only — never let it compete with the scan for IO.
 			folderCounting.CancelAll();
@@ -1681,15 +1724,13 @@ Non-Windows setup:
 			TempDirectory = TempExtractionManager.Register(new("VDF-"));
 			Utils.ThumbCacheHelpers.SetActiveProvider(Utils.ThumbPack.Open(TempDirectory.Path));
 
-			IsScanning = true;
+			SettingsFile.SaveSettings();
+			EnterScanningState();
 			IsReadyToCompare = false;
 			IsGathered = false;
 			TotalDuplicateGroups = 0;
 			TotalDuplicates = 0;
 			TotalDuplicatesSize = string.Empty;
-
-			SettingsFile.SaveSettings();
-			SyncCoreSettings();
 
 			ChangeIsBusyMessage();
 			IsBusy = true;
@@ -1715,6 +1756,30 @@ Non-Windows setup:
 		/// producing pixelated thumbnails (issue #778).
 		/// </summary>
 		internal void SyncCoreSettings() {
+			// Settings stay editable during a scan, but only take effect at the next one:
+			// the running scan works from the copy made when it started. Rewriting that
+			// copy mid-scan (diagnostics, thumbnail loading and the file-pair test all
+			// call this) would change the scan under its feet — and IncludeList.Clear()
+			// below would race the workers reading the include scope.
+			if (IsScanning) {
+				Logger.Instance.Info("Settings not applied to the running scan; they take effect at the next scan.");
+				return;
+			}
+			CopySettingsToEngine();
+		}
+
+		/// <summary>
+		/// Starts the scanning state for a scan that is about to begin. The settings are copied
+		/// FIRST: once <see cref="IsScanning"/> is up, <see cref="SyncCoreSettings"/> leaves the
+		/// engine's copy alone, and copying after it made every scan run on engine defaults —
+		/// no included folders, so it compared nothing and finished at once.
+		/// </summary>
+		internal void EnterScanningState() {
+			CopySettingsToEngine();
+			IsScanning = true;
+		}
+
+		void CopySettingsToEngine() {
 			Scanner.Settings.IncludeSubDirectories = SettingsFile.Instance.IncludeSubDirectories;
 			Scanner.Settings.IncludeImages = SettingsFile.Instance.IncludeImages;
 			Scanner.Settings.GeneratePreviewThumbnails = SettingsFile.Instance.GeneratePreviewThumbnails;
@@ -1743,6 +1808,7 @@ Non-Windows setup:
 			Scanner.Settings.CompareHorizontallyFlipped = SettingsFile.Instance.CompareHorizontallyFlipped;
 			Scanner.Settings.CustomDatabaseFolder = SettingsFile.Instance.CustomDatabaseFolder;
 			Scanner.Settings.DatabaseCheckpointIntervalMinutes = SettingsFile.Instance.DatabaseCheckpointIntervalMinutes;
+			Scanner.Settings.KeepPartialResultsOnStop = SettingsFile.Instance.ShowPartialResultsOnStop;
 			// The language on screen, not the one in the settings: a new choice applies after a restart.
 			Scanner.Settings.LanguageCode = App.Lang.CurrentLanguage;
 			Scanner.Settings.IncludeNonExistingFiles = SettingsFile.Instance.IncludeNonExistingFiles;
@@ -1806,10 +1872,33 @@ Non-Windows setup:
 
 		public ReactiveCommand<Unit, Unit> StopScanCommand => ReactiveCommand.Create(() => {
 			IsPaused = false;
-			IsBusy = true;
-			IsBusyOverlayText = "Stopping all scan threads...";
+			// The engine's own copy decides (settings stay editable during a scan, so the
+			// GUI value may already differ from what this scan was started with).
+			if (Scanner.Settings.KeepPartialResultsOnStop && !IsStoppingWithResults) {
+				// No blocking overlay: the scan finishes by comparing what it has, which can
+				// take a while — the scanning screen keeps showing that, and Stop stays
+				// clickable so a second press can end the comparison sooner.
+				IsStoppingWithResults = true;
+			}
+			else {
+				IsBusy = true;
+				IsBusyOverlayText = "Stopping all scan threads...";
+			}
 			Scanner.Stop();
 		}, CanStopScan);
+
+		bool _IsStoppingWithResults;
+		/// <summary>Stop was pressed and the scan is finishing with the results found so far.</summary>
+		public bool IsStoppingWithResults {
+			get => _IsStoppingWithResults;
+			set => this.RaiseAndSetIfChanged(ref _IsStoppingWithResults, value);
+		}
+
+		/// <summary>CanExecute for actions that must not run alongside a scan.</summary>
+		IObservable<bool> IsNotScanning {
+			[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2026", Justification = WhenAnyValueTrimJustification)]
+			get => this.WhenAnyValue(x => x.IsScanning, scanning => !scanning);
+		}
 
 		IObservable<bool> CanStopScan {
 			[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2026", Justification = WhenAnyValueTrimJustification)]
@@ -1925,6 +2014,8 @@ Non-Windows setup:
 			foreach (var item in groupItems)
 				if (item.ItemInfo.Path != keep.ItemInfo.Path)
 					item.Checked = true;
+			// The kept file stays under every one of its names, here and in other groups.
+			HardLinkSelection.KeepWholeLinkSets(Duplicates, new[] { keep });
 		}
 
 		/// <summary>
@@ -1967,9 +2058,15 @@ Non-Windows setup:
 			if (toDelete.Count == 0) return;
 			bool createLinks = createSymbolLinksInstead || createHardLinksInstead;
 
+			// Disk-touching modes report the space actually freed: a hard-linked file counts once,
+			// and only when every one of its links goes. Removing from the list frees nothing on
+			// disk, so it keeps reporting what the entries add up to.
 			long totalSizeToDelete = 0;
-			foreach (var item in toDelete)
-				totalSizeToDelete += CheckedSizeOf(item);
+			if (fromDisk || createLinks)
+				totalSizeToDelete = HardLinkSelection.FreedBytes(toDelete);
+			else
+				foreach (var item in toDelete)
+					totalSizeToDelete += CheckedSizeOf(item);
 
 			string confirmMessage = createLinks
 					? App.Lang["Message.ReplaceWithLinksConfirm"]
@@ -1978,6 +2075,11 @@ Non-Windows setup:
 					: (blackList ? App.Lang["Message.DeleteFromListBlacklistConfirm"] : App.Lang["Message.DeleteFromListConfirm"]);
 			confirmMessage += Environment.NewLine + Environment.NewLine +
 				string.Format(App.Lang["Message.DeleteConfirmStats"], toDelete.Count, Bidi.Isolate(totalSizeToDelete.BytesToString()));
+			// Warn here rather than on every click: the bulk selection tools would otherwise
+			// raise a dialog per link. Deleting some links of a file only removes those names;
+			// deleting all of them deletes the video.
+			if (fromDisk && !createLinks && BuildHardLinkDeleteWarning(toDelete) is { } hardLinkWarning)
+				confirmMessage += Environment.NewLine + Environment.NewLine + hardLinkWarning;
 
 			MessageBoxButtons? dlgResult = await MessageBoxService.Show(confirmMessage,
 				MessageBoxButtons.Yes | MessageBoxButtons.No);
@@ -1997,6 +2099,14 @@ Non-Windows setup:
 			// caught. This set records the groups that already kept theirs.
 			var tombstonedGroups = new HashSet<Guid>();
 			long freedBytes = 0;
+			// Hard-linked entries free space only as a whole set, so they are summed afterwards.
+			var freedLinks = new List<DuplicateItemVM>();
+			void CountFreed(DuplicateItemVM d) {
+				if (d.ItemInfo.HardLinkSetId != 0)
+					freedLinks.Add(d);
+				else
+					freedBytes += CheckedSizeOf(d);
+			}
 			int missingOnDisk = 0;
 			int total = toDelete.Count;
 			IsBusy = true;
@@ -2063,7 +2173,7 @@ Non-Windows setup:
 										HardLinkUtils.CreateHardLink(dub.ItemInfo.Path, keeper.ItemInfo.Path);
 									else
 										File.CreateSymbolicLink(dub.ItemInfo.Path, keeper.ItemInfo.Path);
-									freedBytes += CheckedSizeOf(dub);
+									CountFreed(dub);
 								}
 							}
 							else if (fromDisk) {
@@ -2071,7 +2181,7 @@ Non-Windows setup:
 										wasBatchRecycled, File.Exists, File.Delete, FileUtils.MoveToTrash)) {
 									case DiskDeletion.Outcome.Deleted:
 									case DiskDeletion.Outcome.AlreadyRecycled:
-										freedBytes += CheckedSizeOf(dub);
+										CountFreed(dub);
 										break;
 									case DiskDeletion.Outcome.MissingEntryOnly:
 										// File was already gone; the entry is still removed from the
@@ -2121,6 +2231,7 @@ Non-Windows setup:
 				IsBusy = false;
 			}
 
+			freedBytes += HardLinkSelection.FreedBytes(freedLinks);
 			if (freedBytes > 0)
 				TotalSizeRemovedInternal += freedBytes;
 
@@ -2146,10 +2257,10 @@ Non-Windows setup:
 					if (actuallyDeleted.Contains(Duplicates[i]))
 						Duplicates.RemoveAt(i);
 
-				// When ExcludeHardLinks is enabled, remove items within each group
-				// that are hardlinks of another remaining item in the same group.
+				// Deleting links changes the link counts of the files they belonged to, and can
+				// leave a group made only of links of one file: read the link sets again.
 				if (SettingsFile.Instance.ExcludeHardLinks)
-					DropHardLinkDuplicates();
+					await ResolveHardLinksAsync(onlyTagged: true);
 
 				// Drop groups that have only one item left (no longer duplicates)
 				DropSingletonGroups();
@@ -2181,38 +2292,6 @@ Non-Windows setup:
 					Duplicates.RemoveAt(i);
 		}
 
-		/// <summary>
-		/// After deletion, re-check remaining groups for items that are hardlinks
-		/// of each other. Within each group, keep only one representative per set
-		/// of hardlinked files.
-		/// </summary>
-		void DropHardLinkDuplicates() {
-			var toRemove = new List<DuplicateItemVM>();
-			foreach (var group in Duplicates.GroupBy(d => d.ItemInfo.GroupId)) {
-				var items = group.ToList();
-				if (items.Count <= 1) continue;
-				var kept = new List<DuplicateItemVM>();
-				foreach (var item in items) {
-					bool isHardLinkOfKept = false;
-					foreach (var k in kept) {
-						if (item.ItemInfo.SizeLong == k.ItemInfo.SizeLong &&
-							HardLinkUtils.AreSameFile(item.ItemInfo.Path, k.ItemInfo.Path)) {
-							isHardLinkOfKept = true;
-							break;
-						}
-					}
-					if (isHardLinkOfKept)
-						toRemove.Add(item);
-					else
-						kept.Add(item);
-				}
-			}
-
-			foreach (var item in toRemove)
-				for (int i = Duplicates.Count - 1; i >= 0; i--)
-					if (ReferenceEquals(Duplicates[i], item)) { Duplicates.RemoveAt(i); break; }
-		}
-
 		public ReactiveCommand<Unit, Unit> ExpandAllGroupsCommand => ReactiveCommand.Create(() => {
 			collapsedResultsGroups.Clear();
 			RebuildResultsList();
@@ -2237,6 +2316,7 @@ Non-Windows setup:
 				foreach (var item in Duplicates)
 					if (item.ItemInfo.GroupId == keeper.ItemInfo.GroupId && !ReferenceEquals(item, keeper))
 						item.Checked = true;
+				HardLinkSelection.KeepWholeLinkSets(Duplicates, new[] { keeper });
 			}
 			NavigateGroup(forward: true);
 		});

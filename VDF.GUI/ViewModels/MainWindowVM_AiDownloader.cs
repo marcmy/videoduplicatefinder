@@ -46,7 +46,7 @@ namespace VDF.GUI.ViewModels {
 		} = string.Empty;
 
 		static string BuildAiComponentsStatusText() => AiComponents.GetState() switch {
-			AiComponentsState.Ready => string.Format(CultureInfo.InvariantCulture, App.Lang["Settings.AiComponents.Ready"], AiComponents.RuntimeVersion),
+			AiComponentsState.Ready => string.Format(CultureInfo.InvariantCulture, App.Lang["Settings.AiComponents.Ready"], AiComponents.RuntimeDescription),
 			AiComponentsState.RuntimeMissing => App.Lang["Settings.AiComponents.RuntimeMissing"],
 			AiComponentsState.ModelMissing => App.Lang["Settings.AiComponents.ModelMissing"],
 			_ => App.Lang["Settings.AiComponents.Missing"],
@@ -54,9 +54,11 @@ namespace VDF.GUI.ViewModels {
 
 		void RefreshAiComponentsStatus() => AiComponentsStatusText = BuildAiComponentsStatusText();
 
+		// Locked during a scan: the download replaces model and runtime files the running
+		// scan may have loaded.
 		public ReactiveCommand<Unit, Unit> DownloadAiComponentsCommand => ReactiveCommand.CreateFromTask(async () => {
 			await DownloadAiComponentsAsync();
-		});
+		}, IsNotScanning);
 
 		internal async Task DownloadAiComponentsAsync() {
 			if (IsAiDownloadInProgress) return;

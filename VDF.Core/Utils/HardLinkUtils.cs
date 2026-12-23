@@ -68,7 +68,7 @@ namespace VDF.Core.Utils {
 		/// </summary>
 		public static void CreateHardLink(string linkPath, string existingFilePath) {
 			if (CoreUtils.IsWindows) {
-				if (!CreateHardLinkW(linkPath, existingFilePath, IntPtr.Zero))
+				if (!CreateHardLinkW(ToWin32Path(linkPath), ToWin32Path(existingFilePath), IntPtr.Zero))
 					throw new IOException($"Failed to create hard link '{linkPath}' -> '{existingFilePath}' (Win32 error {Marshal.GetLastPInvokeError()}). Note: hard links require both paths to be on the same volume.");
 				return;
 			}
@@ -106,11 +106,13 @@ namespace VDF.Core.Utils {
 
 		const int AT_FDCWD = -100;
 		const uint STATX_INO = 0x100;
+		const uint STATX_NLINK = 0x4;
 
 		/// <summary>struct statx (linux/stat.h): 256 bytes on every architecture; device is always filled.</summary>
 		[StructLayout(LayoutKind.Explicit, Size = 256)]
 		struct StatxBuffer {
 			[FieldOffset(0)] public uint Mask;
+			[FieldOffset(16)] public uint LinkCount;
 			[FieldOffset(32)] public ulong Ino;
 			[FieldOffset(136)] public uint DevMajor;
 			[FieldOffset(140)] public uint DevMinor;
@@ -120,6 +122,7 @@ namespace VDF.Core.Utils {
 		[StructLayout(LayoutKind.Explicit, Size = 256)]
 		struct DarwinStat {
 			[FieldOffset(0)] public int Dev;
+			[FieldOffset(6)] public ushort LinkCount;
 			[FieldOffset(8)] public ulong Ino;
 		}
 
@@ -134,8 +137,12 @@ namespace VDF.Core.Utils {
 		/// The device and inode number of <paramref name="path"/> (following symlinks, like stat), or
 		/// false when the file cannot be read or the C library lacks the call.
 		/// </summary>
-		internal static bool TryGetFileIdPosix(string path, out (ulong Device, ulong Inode) id) {
+		internal static bool TryGetFileIdPosix(string path, out (ulong Device, ulong Inode) id) =>
+			TryGetFileIdPosix(path, out id, out _);
+
+		static bool TryGetFileIdPosix(string path, out (ulong Device, ulong Inode) id, out uint linkCount) {
 			id = default;
+			linkCount = 0;
 			try {
 				if (OperatingSystem.IsMacOS()) {
 					DarwinStat st;
@@ -145,11 +152,13 @@ namespace VDF.Core.Utils {
 					if (result != 0)
 						return false;
 					id = ((uint)st.Dev, st.Ino);
+					linkCount = st.LinkCount;
 					return true;
 				}
-				if (Statx(AT_FDCWD, path, 0, STATX_INO, out var stx) != 0 || (stx.Mask & STATX_INO) == 0)
+				if (Statx(AT_FDCWD, path, 0, STATX_INO | STATX_NLINK, out var stx) != 0 || (stx.Mask & STATX_INO) == 0)
 					return false;
 				id = (MakeDev(stx.DevMajor, stx.DevMinor), stx.Ino);
+				linkCount = (stx.Mask & STATX_NLINK) != 0 ? stx.LinkCount : 0;
 				return true;
 			}
 			catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException) {
@@ -185,10 +194,43 @@ namespace VDF.Core.Utils {
 		const uint FILE_READ_ATTRIBUTES = 0x0080;
 		const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
 
+		/// <summary>
+		/// The identity of the data a path points at: two paths with equal identities are
+		/// hard links of one file. Windows: volume serial plus the 64-bit file index from
+		/// GetFileInformationByHandle. Elsewhere: st_dev plus st_ino.
+		/// </summary>
+		internal readonly record struct FileIdentity(ulong Volume, ulong FileIndex);
+
 		public static bool AreSameFile(string filepath, string otherFilepath) {
 			if (CoreUtils.IsWindows)
 				return AreSameFileWindows(filepath, otherFilepath);
 			return AreSameFilePosix(filepath, otherFilepath);
+		}
+
+		/// <summary>Reads a physical identity; unreadable paths remain unique.</summary>
+		public static bool TryGetFileIdentity(string filepath, out FileIdentity identity) =>
+			TryGetLinkInfo(filepath, out identity, out _);
+
+		/// <summary>
+		/// Reads the physical identity and total name count, including links outside the results.
+		/// The count is needed to decide whether a deletion frees the underlying file's data.
+		/// </summary>
+		public static bool TryGetLinkInfo(string filepath, out FileIdentity identity, out uint linkCount) {
+			identity = default;
+			linkCount = 0;
+			if (!CoreUtils.IsWindows) {
+				if (!TryGetFileIdPosix(filepath, out var posixId, out linkCount) || linkCount == 0)
+					return false;
+				identity = new FileIdentity(posixId.Device, posixId.Inode);
+				return true;
+			}
+			if (!TryGetFileIdWindows(filepath, out var id))
+				return false;
+			if ((id.VolumeSerial, id.FileIndexHigh, id.FileIndexLow) == (0u, 0u, 0u))
+				return false;
+			identity = new FileIdentity(id.VolumeSerial, ((ulong)id.FileIndexHigh << 32) | id.FileIndexLow);
+			linkCount = id.NumberOfLinks;
+			return true;
 		}
 
 		static bool AreSameFilePosix(string filepath, string otherFilepath) =>
@@ -197,34 +239,50 @@ namespace VDF.Core.Utils {
 			fileA == fileB;
 
 		static bool AreSameFileWindows(string filepath, string otherFilepath) {
-			if (!TryGetFileIdWindows(filepath, out var fileA)) {
-				return FallbackWindows(filepath, otherFilepath);
-			}
-			if (!TryGetFileIdWindows(otherFilepath, out var fileB)) {
-				return FallbackWindows(filepath, otherFilepath);
-			}
-
-			// Heuristic: some providers may return zeros; treat as unknown
-			if ((fileA.VolumeSerial, fileA.FileIndexHigh, fileA.FileIndexLow) == (0u, 0u, 0u))
-				return FallbackWindows(filepath, otherFilepath);
-			if ((fileB.VolumeSerial, fileB.FileIndexHigh, fileB.FileIndexLow) == (0u, 0u, 0u))
-				return FallbackWindows(filepath, otherFilepath);
-
-			return fileA.Equals(fileB);
+			if (TryGetFileIdentity(filepath, out var fileA) && TryGetFileIdentity(otherFilepath, out var fileB))
+				return fileA == fileB;
+			return FallbackWindows(filepath, otherFilepath);
 		}
 		static bool FallbackWindows(string filepath, string otherFilepath) {
+			// GetHardLinksWindows rebuilds each link as volume + path. NTFS names are
+			// case-insensitive, and either side may carry the extended-length prefix.
+			string other = StripExtendedPrefix(otherFilepath);
 			foreach (var link in GetHardLinksWindows(filepath))
-				if (otherFilepath == link) {
+				if (string.Equals(StripExtendedPrefix(link), other, StringComparison.OrdinalIgnoreCase))
 					return true;
-				}
 			return false;
 		}
 
-		static bool TryGetFileIdWindows(string filepath, out (uint VolumeSerial, uint FileIndexHigh, uint FileIndexLow) fileId) {
+		const string ExtendedPrefix = @"\\?\";
+		const string ExtendedUncPrefix = @"\\?\UNC\";
+
+		static string StripExtendedPrefix(string path) {
+			if (path.StartsWith(ExtendedUncPrefix, StringComparison.Ordinal))
+				return @"\\" + path.Substring(ExtendedUncPrefix.Length);
+			if (path.StartsWith(ExtendedPrefix, StringComparison.Ordinal))
+				return path.Substring(ExtendedPrefix.Length);
+			return path;
+		}
+
+		/// <summary>
+		/// The raw Win32 calls here bypass .NET's own long-path handling, so a path at or past
+		/// MAX_PATH failed to open and its file silently counted as "not a hard link". Long
+		/// paths are passed in the extended-length form, which has no such limit.
+		/// </summary>
+		internal static string ToWin32Path(string path) {
+			if (path.Length < 248 || path.StartsWith(ExtendedPrefix, StringComparison.Ordinal) || path.StartsWith(@"\\.\", StringComparison.Ordinal))
+				return path;
+			string full = Path.GetFullPath(path);
+			if (full.StartsWith(@"\\", StringComparison.Ordinal))
+				return ExtendedUncPrefix + full.Substring(2);
+			return ExtendedPrefix + full;
+		}
+
+		static bool TryGetFileIdWindows(string filepath, out (uint VolumeSerial, uint FileIndexHigh, uint FileIndexLow, uint NumberOfLinks) fileId) {
 			fileId = default;
 			try {
 				using SafeFileHandle handle = CreateFileW(
-					filepath,
+					ToWin32Path(filepath),
 					FILE_READ_ATTRIBUTES,
 					FileShare.ReadWrite | FileShare.Delete,
 					IntPtr.Zero,
@@ -235,7 +293,7 @@ namespace VDF.Core.Utils {
 					return false;
 				if (!GetFileInformationByHandle(handle, out var info))
 					return false;
-				fileId = (info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow);
+				fileId = (info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow, info.NumberOfLinks);
 				return true;
 			}
 			catch (Exception ex) {
@@ -245,6 +303,7 @@ namespace VDF.Core.Utils {
 		}
 
 		static IEnumerable<string> GetHardLinksWindows(string filepath) {
+			filepath = ToWin32Path(filepath);
 			char[] buffer = ArrayPool<char>.Shared.Rent(512);
 			try {
 				int stringLength = buffer.Length;

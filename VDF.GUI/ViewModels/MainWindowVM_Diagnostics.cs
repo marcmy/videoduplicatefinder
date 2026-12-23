@@ -14,6 +14,9 @@
 // */
 //
 
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
 using System.Reactive;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -23,6 +26,7 @@ using ReactiveUI;
 using VDF.Core.FFTools;
 using VDF.Core.FFTools.FFmpegNative;
 using VDF.Core.Utils;
+using VDF.GUI.Data;
 using VDF.GUI.Views;
 
 namespace VDF.GUI.ViewModels {
@@ -46,7 +50,7 @@ namespace VDF.GUI.ViewModels {
 			sb.AppendLine($"Hardware accel:     {Scanner.Settings.HardwareAccelerationMode}");
 			sb.AppendLine($"Percent:            {Scanner.Settings.Percent}");
 			sb.AppendLine($"Use pHash:          {Scanner.Settings.UsePHashing}");
-			sb.AppendLine($"AI matching:        setting={Scanner.Settings.UseAiMatching} (threshold {Scanner.Settings.AiPercent}%), partial={Scanner.Settings.EnableAiPartialDetection} (hit {Scanner.Settings.AiPartialHitPercent}%), components={VDF.Core.AI.AiComponents.GetState()} (runtime {VDF.Core.AI.AiComponents.RuntimeVersion})");
+			sb.AppendLine($"AI matching:        setting={Scanner.Settings.UseAiMatching} (threshold {Scanner.Settings.AiPercent}%), partial={Scanner.Settings.EnableAiPartialDetection} (hit {Scanner.Settings.AiPartialHitPercent}%), components={VDF.Core.AI.AiComponents.GetState()} (runtime {VDF.Core.AI.AiComponents.RuntimeDescription})");
 			sb.AppendLine($"Compare flipped:    {Scanner.Settings.CompareHorizontallyFlipped}");
 			sb.AppendLine($"Ignore black/white: {Scanner.Settings.IgnoreBlackPixels}/{Scanner.Settings.IgnoreWhitePixels}");
 			sb.AppendLine($"Thumbnails:         {Scanner.Settings.ThumbnailCount}");
@@ -55,13 +59,72 @@ namespace VDF.GUI.ViewModels {
 			sb.AppendLine($"Custom FF args:     {(string.IsNullOrWhiteSpace(Scanner.Settings.CustomFFArguments) ? "(none)" : Scanner.Settings.CustomFFArguments)}");
 			sb.AppendLine($"Database entries:   {DatabaseUtils.Database.Count}");
 			sb.AppendLine($"Process memory:     {CoreUtils.DescribeProcessMemory()}");
+			sb.AppendLine($"Data folder:        {CoreUtils.StateFolder} ({CoreUtils.DataFolderInfo.Describe()})");
+			if (!string.Equals(CoreUtils.StateFolder, CoreUtils.SettingsFolder, StringComparison.Ordinal))
+				sb.AppendLine($"Settings folder:    {CoreUtils.SettingsFolder}");
 			return sb.ToString();
 		}
 
+		// Where databases, settings, logs and AI components live (see VDF.Core.Utils.DataFolder).
+		public string DataFolderPath => CoreUtils.StateFolder;
+		public string DataFolderSourceText => string.Format(App.Lang["MainWindow.Settings.Diagnostics.DataFolder.Source"], CoreUtils.DataFolderInfo.Describe());
+
+		public ReactiveCommand<Unit, Unit> OpenDataFolderCommand => ReactiveCommand.Create(() => {
+			try {
+				Process.Start(new ProcessStartInfo {
+					FileName = CoreUtils.StateFolder,
+					UseShellExecute = true,
+				});
+			}
+			catch (Exception ex) {
+				Logger.Instance.Warn($"Could not open the data folder {CoreUtils.StateFolder}: {ex.Message}");
+			}
+		});
+
+		// A redactor primed with the folders the user scans, so "D:\Private" is hidden even
+		// when no file inside it shows up in the text. One instance per shared artifact.
+		static LogRedactor CreateSharingRedactor() => new(LogRedactorOptions.ForCurrentUser(
+			SettingsFile.Instance.Includes.Concat(SettingsFile.Instance.Blacklists)));
+
 		public ReactiveCommand<Unit, Unit> CopyDiagnosticsCommand => ReactiveCommand.Create(() => {
 			string report = BuildDiagnosticsReport();
+			if (SettingsFile.Instance.RedactSharedDiagnostics)
+				report = CreateSharingRedactor().Redact(report);
 			FilePairTestResult = report; // show it too, so the user can see what's being shared
 			ApplicationHelpers.MainWindow.Clipboard?.SetTextAsync(report);
+		});
+
+		// Writes a copy of log.txt for an issue or a forum post. Redaction happens on the way
+		// out so the user's own log keeps real paths for their own troubleshooting.
+		public ReactiveCommand<Unit, Unit> ExportLogCommand => ReactiveCommand.CreateFromTask(async () => {
+			bool redact = SettingsFile.Instance.RedactSharedDiagnostics;
+			var result = await Utils.PickerDialogUtils.SaveFilePicker(new FilePickerSaveOptions {
+				Title = App.Lang["MainWindow.Settings.Diagnostics.ExportLog"],
+				SuggestedFileName = redact ? "vdf-log-redacted.txt" : "vdf-log.txt",
+				DefaultExtension = ".txt"
+			});
+			if (string.IsNullOrEmpty(result))
+				return;
+			string message;
+			try {
+				string text = File.Exists(Logger.LogFilePath) ? LogRedactor.ReadShared(Logger.LogFilePath) : string.Empty;
+				if (redact) {
+					var redactor = CreateSharingRedactor();
+					text = redactor.Redact(text);
+					message = string.Format(App.Lang["MainWindow.Settings.Diagnostics.ExportLog.DoneRedacted"], result, redactor.RedactedFileCount, redactor.RedactedFolderCount);
+				}
+				else {
+					message = string.Format(App.Lang["MainWindow.Settings.Diagnostics.ExportLog.Done"], result);
+				}
+				if (string.Equals(Path.GetFullPath(result), Path.GetFullPath(Logger.LogFilePath), StringComparison.OrdinalIgnoreCase))
+					throw new IOException("The export must not overwrite log.txt.");
+				await File.WriteAllTextAsync(result, text, new UTF8Encoding(false));
+			}
+			catch (Exception ex) {
+				Logger.Instance.Error($"Could not export the log: {ex.Message}");
+				message = App.Lang["MainWindow.Settings.Diagnostics.ExportLog.Failed"];
+			}
+			await MessageBoxService.Show(message);
 		});
 
 		public ReactiveCommand<Unit, Unit> ExportGrayBytesCommand => ReactiveCommand.CreateFromTask(async () => {
@@ -76,6 +139,7 @@ namespace VDF.GUI.ViewModels {
 			await MessageBoxService.Show(ok
 				? string.Format(App.Lang["MainWindow.Settings.Diagnostics.ExportGrayBytes.Done"], result)
 				: App.Lang["MainWindow.Settings.Diagnostics.ExportGrayBytes.Failed"]);
-		});
+		// Locked during a scan: it walks the database the scan's workers are writing to.
+		}, IsNotScanning);
 	}
 }
