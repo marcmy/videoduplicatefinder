@@ -54,6 +54,19 @@ namespace VDF.Core {
 		internal PauseTokenSource pauseTokenSource = new();
 		CancellationTokenSource cancelationTokenSource = new();
 		internal readonly List<float> positionList = new();
+		/// <summary>
+		/// Frames per video the last scan in this process sampled. With the nested layout
+		/// (<see cref="GatheredSampleLayout"/>) a quick rescan (compare only) can use this
+		/// many frames or fewer without decoding; with the legacy layout only this count.
+		/// </summary>
+		public int GatheredThumbnailCount { get; private set; }
+		/// <summary>The sample-position layout the last scan in this process used.</summary>
+		public SamplePositionLayout GatheredSampleLayout { get; private set; }
+
+		/// <summary>True when a quick rescan with <paramref name="thumbnailCount"/> frames finds every frame cached by the last scan.</summary>
+		public bool CanQuickRescanWith(int thumbnailCount) =>
+			thumbnailCount >= 1 && (thumbnailCount == GatheredThumbnailCount ||
+				(GatheredSampleLayout == SamplePositionLayout.Nested && thumbnailCount <= GatheredThumbnailCount));
 		// The video compare switches from the linear pair loop to duration buckets at this
 		// many videos (avoids bucket overhead on small libraries). Internal so tests can
 		// drive the bucketed path deliberately.
@@ -124,6 +137,14 @@ namespace VDF.Core {
 		// True between StartSearch beginning a log session and the chained StartCompare
 		// joining it; lets a standalone StartCompare open its own session instead.
 		bool compareIsChainedToSearch;
+
+		/// <summary>
+		/// True when the last scan was stopped by the user and finished with what it had
+		/// found so far (<see cref="Settings.KeepPartialResultsOnStop"/>) instead of every
+		/// file being fingerprinted and compared. Valid when <see cref="ScanDone"/> fires;
+		/// reset when the next scan or compare starts.
+		/// </summary>
+		public bool ResultsArePartial { get; private set; }
 
 		string T(string key, params object[] args) =>
 			LanguageService.Instance.Get(Settings.LanguageCode, key, args);
@@ -345,6 +366,9 @@ namespace VDF.Core {
 				await BuildFileList(cancelationTokenSource.Token);
 				Logger.Instance.Info(T("Log.FinishedBuildingFileList", SearchTimer.StopGetElapsedAndRestart()));
 				FilesEnumerated?.Invoke(this, new EventArgs());
+				// A stop during the file walk has nothing worth comparing yet: only a stop
+				// once fingerprinting has begun may finish with partial results.
+				bool fingerprintingStarted = !cancelationTokenSource.IsCancellationRequested;
 				try {
 					if (!cancelationTokenSource.IsCancellationRequested && Settings.UseAiMatching) {
 						unionEmbeddingStore = AI.UnionEmbeddingStore.Load();
@@ -379,8 +403,22 @@ namespace VDF.Core {
 				lock (checkpointLock)
 					DatabaseUtils.SaveDatabase();
 				BuildingHashesDone?.Invoke(this, new EventArgs());
-				if (!cancelationTokenSource.IsCancellationRequested) {
-					if (searchAndCompare)
+				bool stopped = cancelationTokenSource.IsCancellationRequested;
+				// Stopped mid-fingerprinting with partial results wanted: compare what was
+				// fingerprinted. Entries this scan never reached keep their default invalid
+				// flag and ones cut off mid-sampling fail the compare snapshot check, so the
+				// compare covers exactly the files finished so far. PrepareCompare swaps in a
+				// fresh cancellation source, so a second Stop still ends the compare.
+				bool keepPartial = ComparesAfterStoppedFingerprinting(stopped, searchAndCompare,
+					fingerprintingStarted, Settings.KeepPartialResultsOnStop);
+				if (keepPartial) {
+					ResultsArePartial = true;
+					Logger.Instance.Info("Scan stopped while fingerprinting: comparing the files fingerprinted so far.");
+				}
+				if (!stopped || keepPartial) {
+					if (keepPartial)
+						RunCompare(finishingStoppedScan: true);
+					else if (searchAndCompare)
 						StartCompare();
 					else
 						isScanning = false; // search-only: no StartCompare to clear it
@@ -396,34 +434,65 @@ namespace VDF.Core {
 			}
 		}
 
-		public async void StartCompare() {
+		/// <summary>
+		/// Whether a search whose fingerprinting was stopped goes on to compare what it has.
+		/// Only with partial results wanted, only once fingerprinting began (a stop during
+		/// the file walk has nothing to compare), and only when the search chains into the
+		/// compare (search-only callers such as the CLI drive the phases themselves).
+		/// </summary>
+		internal static bool ComparesAfterStoppedFingerprinting(bool stopped, bool searchAndCompare,
+			bool fingerprintingStarted, bool keepPartialResultsOnStop) =>
+			stopped && searchAndCompare && fingerprintingStarted && keepPartialResultsOnStop;
+
+		public void StartCompare() => RunCompare(finishingStoppedScan: false);
+
+		/// <summary>Test hook: the compare that finishes a search stopped while fingerprinting.</summary>
+		internal void StartCompareFinishingStoppedScan() => RunCompare(finishingStoppedScan: true);
+
+		/// <param name="finishingStoppedScan">
+		/// The user stopped the search while fingerprinting and wants the results found so far:
+		/// compare what was fingerprinted and finish. The follow-up passes (partial clips, AI
+		/// partial detection, track languages) are skipped — PrepareCompare hands this compare
+		/// a fresh, uncancelled token, so without this they would all run, one phase after
+		/// another, after the user pressed Stop.
+		/// </param>
+		async void RunCompare(bool finishingStoppedScan) {
 			try {
 				// Standalone compare runs (GUI compare-only rescan, CLI compare command) get
 				// their own log session; a compare chained to StartSearch stays in the scan's.
-				if (!compareIsChainedToSearch)
+				if (!compareIsChainedToSearch) {
 					Logger.Instance.BeginSession(T("Log.SessionCompare"));
+					ResultsArePartial = false;
+				}
 				compareIsChainedToSearch = false;
+				if (finishingStoppedScan)
+					ResultsArePartial = true;
 				PrepareCompare();
 				SearchTimer.Start();
 				ElapsedTimer.Start();
 				Logger.Instance.Info(T("Log.ScanForDuplicates"));
+				// No token on Task.Run: each pass observes the token itself. A token here only
+				// turns a Stop landing between the guard and the start into a
+				// TaskCanceledException, which would discard results a stopped scan may keep.
 				if (!cancelationTokenSource.IsCancellationRequested)
-					await Task.Run(ScanForDuplicates, cancelationTokenSource.Token);
-				if (!cancelationTokenSource.IsCancellationRequested && Settings.EnablePartialClipDetection)
-					await Task.Run(ScanForPartialDuplicates, cancelationTokenSource.Token);
-				// After the audio pass: videos it already grouped are excluded, the visual
-				// pass only adds pairs audio could not see (no/replaced audio, music-only).
-				if (!cancelationTokenSource.IsCancellationRequested && Settings.EnableAiPartialDetection)
-					await Task.Run(ScanForPartialDuplicatesVisual, cancelationTokenSource.Token);
-				if (!cancelationTokenSource.IsCancellationRequested)
-					await Task.Run(BackfillTrackLanguages, cancelationTokenSource.Token);
+					await Task.Run(ScanForDuplicates);
+				if (finishingStoppedScan)
+					Logger.Instance.Info("Scan was stopped: skipping the partial-clip, AI partial and track-language passes.");
+				else
+					await RunFollowUpPasses();
 				if (cancelationTokenSource.IsCancellationRequested) {
 					// The passes swallow their internal OperationCanceledExceptions, so a
 					// Stop pressed during any of them would otherwise fall through to
-					// ScanDone and present partial results as a completed scan.
-					AbortScanOnError(new OperationCanceledException());
-					return;
+					// ScanDone and present partial results as a completed scan. Either abort,
+					// or — when wanted — finish with what was found, flagged as partial.
+					if (!Settings.KeepPartialResultsOnStop) {
+						AbortScanOnError(new OperationCanceledException());
+						return;
+					}
+					ResultsArePartial = true;
+					Logger.Instance.Info($"Scan stopped while comparing: keeping the {Duplicates.Count:N0} duplicate(s) found so far; the remaining passes were skipped.");
 				}
+				ResolveHardLinkedDuplicates();
 				SearchTimer.Stop();
 				ElapsedTimer.Stop();
 				Logger.Instance.Info(T("Log.FinishedScanForDuplicates", SearchTimer.Elapsed));
@@ -435,11 +504,27 @@ namespace VDF.Core {
 					DatabaseUtils.SaveDatabase();
 				isScanning = false;
 				ScanDone?.Invoke(this, new EventArgs());
-				Logger.Instance.Info(T("Log.ScanDone"));
+				Logger.Instance.Info(ResultsArePartial ? "Scan stopped early: showing partial results." : T("Log.ScanDone"));
 			}
 			catch (Exception ex) {
 				AbortScanOnError(ex);
 			}
+		}
+
+		// Engine-local counter for verifying follow-up dispatch without relying on the global logger.
+		internal int FollowUpPassInvocations { get; private set; }
+
+		/// <summary>The passes after the duplicate compare; each one honours Stop itself.</summary>
+		async Task RunFollowUpPasses() {
+			FollowUpPassInvocations++;
+			if (!cancelationTokenSource.IsCancellationRequested && Settings.EnablePartialClipDetection)
+				await Task.Run(ScanForPartialDuplicates);
+			// After the audio pass: videos it already grouped are excluded, the visual
+			// pass only adds pairs audio could not see (no/replaced audio, music-only).
+			if (!cancelationTokenSource.IsCancellationRequested && Settings.EnableAiPartialDetection)
+				await Task.Run(ScanForPartialDuplicatesVisual);
+			if (!cancelationTokenSource.IsCancellationRequested)
+				await Task.Run(BackfillTrackLanguages);
 		}
 
 		/// <summary>
@@ -480,6 +565,7 @@ namespace VDF.Core {
 				AI.AiComponents.EnsureReady();
 
 			CancelAllTasks();
+			ResultsArePartial = false;
 
 			FfmpegEngine.HardwareAccelerationMode = Settings.HardwareAccelerationMode;
 			FfmpegEngine.CustomFFArguments = Settings.CustomFFArguments;
@@ -504,19 +590,65 @@ namespace VDF.Core {
 		}
 
 		/// <summary>
-		/// Relative positions (between 0 and 1, both exclusive) of the frames sampled per
-		/// video: evenly spaced, never the very first or last frame. The one definition for
-		/// the scan, the thumbnail reload, the pair diagnostic and the frontends that show
-		/// the sampled frames, so that what is shown is what was compared.
+		/// After the scan loaded its database: fix the layout for this scan, record it in
+		/// the database header and rebuild the positions with it.
 		/// </summary>
-		public static List<float> BuildSamplePositions(int thumbnailCount) {
+		internal void AdoptDatabaseSampleLayout() {
+			SamplePositionLayout layout = DatabaseUtils.AdoptSamplePositionLayout(Settings.ThumbnailCount);
+			positionList.Clear();
+			positionList.AddRange(BuildSamplePositions(Settings.ThumbnailCount, layout));
+			GatheredThumbnailCount = positionList.Count;
+			GatheredSampleLayout = layout;
+		}
+
+		/// <summary>
+		/// Relative positions (between 0 and 1, both exclusive) of the frames sampled per
+		/// video, in ascending order, never the very first or last frame, in the layout the
+		/// loaded database uses for that count (<see cref="DatabaseUtils.ResolveSamplePositionLayout(int)"/>).
+		/// The one definition for the scan, the thumbnail reload, the pair diagnostic and the
+		/// frontends that show the sampled frames, so that what is shown is what was compared.
+		/// </summary>
+		public static List<float> BuildSamplePositions(int thumbnailCount) =>
+			BuildSamplePositions(thumbnailCount, DatabaseUtils.ResolveSamplePositionLayout(thumbnailCount));
+
+		/// <summary>
+		/// Relative sample positions for <paramref name="thumbnailCount"/> frames in
+		/// <paramref name="layout"/>, ascending.
+		/// </summary>
+		/// <remarks>
+		/// <see cref="SamplePositionLayout.Legacy"/>: k / (n + 1), float-accumulated exactly as
+		/// databases were keyed before nested positions, so their cached frames match bit for bit.
+		/// <see cref="SamplePositionLayout.Nested"/>: the first n terms of the base-2 van der
+		/// Corput sequence (1/2, 1/4, 3/4, 1/8, 5/8, 3/8, 7/8, 1/16, ...), sorted. A smaller
+		/// count's positions are always a subset of a larger count's, so lowering the frame
+		/// count reuses cached frames with no decoding and raising it decodes only the added
+		/// positions. Every term is an exact binary fraction, so shared positions are identical
+		/// cache keys. For 1, 3, 7 and 15 frames both layouts are the same; other counts are
+		/// evenly spaced within a factor of two (no gap is more than twice another).
+		/// </remarks>
+		public static List<float> BuildSamplePositions(int thumbnailCount, SamplePositionLayout layout) {
 			var positions = new List<float>(Math.Max(0, thumbnailCount));
-			float positionCounter = 0f;
-			for (int i = 0; i < thumbnailCount; i++) {
-				positionCounter += 1.0F / (thumbnailCount + 1);
-				positions.Add(positionCounter);
+			if (layout == SamplePositionLayout.Legacy) {
+				float positionCounter = 0f;
+				for (int i = 0; i < thumbnailCount; i++) {
+					positionCounter += 1.0F / (thumbnailCount + 1);
+					positions.Add(positionCounter);
+				}
+				return positions;
 			}
+			for (int k = 1; k <= thumbnailCount; k++)
+				positions.Add(VanDerCorputBase2(k));
+			positions.Sort();
 			return positions;
+		}
+
+		/// <summary>The k-th term (k ≥ 1) of the base-2 van der Corput sequence: k's binary digits mirrored behind the binary point.</summary>
+		static float VanDerCorputBase2(int k) {
+			double value = 0d, digit = 0.5d;
+			for (; k > 0; k >>= 1, digit *= 0.5d)
+				if ((k & 1) != 0)
+					value += digit;
+			return (float)value;
 		}
 
 		/// <summary>
@@ -563,14 +695,12 @@ namespace VDF.Core {
 			// union pass only reads cached embeddings at compare time and needs nothing.
 			if (Settings.EnableAiPartialDetection)
 				AI.AiComponents.EnsureReady();
-			if (positionList.Count == 0) {
-				// Fresh process running compare-only (CLI 'compare' on an existing database):
-				// the list is built during PrepareSearch, which never ran here (issue #790).
-				BuildPositionList();
-			}
-			else if (Settings.ThumbnailCount != positionList.Count) {
-				throw new Exception("Number of thumbnails can't be changed between quick rescans! Rescan has been aborted.");
-			}
+			// A quick rescan after a scan in this process: a different frame count only works
+			// when every needed frame is cached, i.e. the nested layout and a lower count.
+			// Checked before loading anything so a refused rescan changes nothing.
+			if (positionList.Count > 0 && Settings.ThumbnailCount != positionList.Count &&
+				!CanQuickRescanWith(Settings.ThumbnailCount))
+				throw new Exception("Number of thumbnails can't be changed to this value between quick rescans! Rescan has been aborted.");
 			NormalizeScanPaths();
 			if (DatabaseUtils.Database.Count == 0) {
 				// Also a compare-only concern: the database is normally loaded by
@@ -586,6 +716,18 @@ namespace VDF.Core {
 					if (entry.invalid && reason != null)
 						LogExcludedFile(entry, reason);
 				}
+			}
+
+			if (positionList.Count == 0) {
+				// Fresh process running compare-only (CLI 'compare' on an existing database):
+				// the list is built during PrepareSearch, which never ran here (issue #790).
+				// Built after the database load above: the layout comes from its header.
+				BuildPositionList();
+			}
+			else if (Settings.ThumbnailCount != positionList.Count) {
+				// Nested layout, lower count (checked above): a subset of the gathered positions.
+				positionList.Clear();
+				positionList.AddRange(BuildSamplePositions(Settings.ThumbnailCount, GatheredSampleLayout));
 			}
 
 			// #863: a compare-only run (CLI compare, quick rescan) never goes through
@@ -687,6 +829,7 @@ namespace VDF.Core {
 		Task BuildFileList(CancellationToken cancellationToken) => Task.Run(() => {
 
 			DatabaseUtils.LoadDatabase();
+			AdoptDatabaseSampleLayout();
 			QuarantineCrashSuspects();
 			if (DatabaseUtils.DbVersion < 2) {
 				// Legacy 16x16 gray data cannot produce pHashes — neither the pHash mode
@@ -1063,6 +1206,10 @@ namespace VDF.Core {
 						if (entry.OsHash == null && IsInIncludeScope(entry))
 							entry.OsHash = OsHashUtils.TryCompute(entry.Path);
 
+						// Frames cached under an older, float-drifted position key count as
+						// cached: move them onto the exact keys before any "already sampled" check.
+						entry.SnapCachedPositionKeys(positionList, Settings.MaxSamplingDurationSeconds);
+
 						if (Settings.IncludeMissingFiles && entry.grayBytes?.Count > 0) {
 							bool hasAllInformation = entry.IsImage && HasUsableCachedGray(entry, 0);
 							if (!entry.IsImage) {
@@ -1419,6 +1566,9 @@ namespace VDF.Core {
 				return true;
 			}
 
+			// Compare-only runs never pass through GatherInfos, so older drifted keys are
+			// snapped here too.
+			entry.SnapCachedPositionKeys(positionList, Settings.MaxSamplingDurationSeconds);
 			var gray = new byte[]?[positionList.Count];
 			var positionKeys = Settings.UseAiMatching ? new double[positionList.Count] : null;
 			for (int j = 0; j < positionList.Count; j++) {
@@ -1586,43 +1736,26 @@ namespace VDF.Core {
 
 		bool TryComparePHashes(ulong[]? phashes, ulong[]? phashesComp, out float difference) {
 			difference = 1f;
-			float differenceLimitpHash = Settings.Percent / 100f;
-
-			// Entries with unrecoverable pHash data were dropped during snapshot
-			// building; a null array only occurs on the flip path when the flipped
-			// hashes could not be computed.
 			if (phashes == null || phashesComp == null)
 				return false;
 
-			// A pair is a duplicate when at least PHashRequiredMatchingSampleRatio
-			// of the sampled positions individually pass the similarity threshold.
-			// Comparing only one position made a single coincidental frame (black
-			// intro, title card) enough to report two unrelated videos as
-			// duplicates — and a single divergent frame enough to miss real ones.
 			int sampleCount = Math.Min(phashes.Length, phashesComp.Length);
 			if (sampleCount == 0)
 				return false;
-			// requiredMatches is the same for every pair in a scan; the compare phase
-			// precomputes it (matchingRequiredSampleMatches). Direct/diagnostic callers
-			// leave it null and compute locally.
 			int requiredMatches = matchingRequiredSampleMatches is int precomputed && sampleCount == positionList.Count
 				? precomputed
 				: Math.Max(1, (int)Math.Ceiling(sampleCount * Math.Clamp(Settings.PHashRequiredMatchingSampleRatio, 0.01f, 1f)));
+			int maxDifferentBits = (int)Math.Floor((1.0 - Settings.Percent / 100.0) * 64.0);
 			int matches = 0;
-			// Mean dissimilarity over ALL sampled positions, not just the matching ones:
-			// dividing both orientations by the same sampleCount keeps the normal and
-			// flipped `difference` values comparable for the flip-vs-normal selection in
-			// TryCheckDuplicate, and stops a fully divergent frame from being hidden
-			// behind the high average of the few frames that happened to pass.
 			float pHashDiffSum = 0f;
 
 			for (int j = 0; j < sampleCount; j++) {
-				bool pass = pHash.PHashCompare.IsDuplicateByPercent(phashes[j], phashesComp[j], out float similarity, differenceLimitpHash, strict: true);
-				pHashDiffSum += 1f - similarity;
-				if (pass)
+				int differingBits = BitOperations.PopCount(phashes[j] ^ phashesComp[j]);
+				pHashDiffSum += differingBits / 64f;
+				if (differingBits <= maxDifferentBits)
 					matches++;
 				else if (matches + (sampleCount - j - 1) < requiredMatches)
-					return false; // quorum unreachable — skip the remaining samples
+					return false;
 			}
 			if (matches < requiredMatches)
 				return false;
@@ -1849,12 +1982,15 @@ namespace VDF.Core {
 				bool isDuplicate = TryCheckDuplicate(entry, compItem, flippedGrayBytes, flippedPHashes, out float difference, out DuplicateFlags flags);
 
 				// Hard links are the same data on disk, so a pair can only be one if the sizes match;
-				// for videos the equal-duration test is a second cheap prefilter before the
-				// AreSameFile syscalls. Images never carry a duration and are exempt from that
-				// test. The diagnostic's copy of this gate in ScanEngine_Diagnostic.cs must agree.
+				// that is the cheap prefilter before the AreSameFile syscalls. Durations are not
+				// compared: they come from the database cache, and two links probed at different
+				// times (CLI ffprobe vs the native binding, or an older VDF) can disagree by a few
+				// milliseconds, which let hard-linked pairs through. This gate only stops a direct
+				// pair; links that meet through a third file are settled afterwards by
+				// ResolveHardLinkedDuplicates. The diagnostic's copy in ScanEngine_Diagnostic.cs
+				// must agree.
 				if (isDuplicate &&
 					entry.FileSize == compItem.FileSize &&
-					(entry.IsImage || entry.mediaInfo!.Duration == compItem.mediaInfo!.Duration) &&
 					Settings.ExcludeHardLinks &&
 					HardLinkUtils.AreSameFile(entry.Path, compItem.Path)) {
 					isDuplicate = false;
@@ -1915,7 +2051,9 @@ namespace VDF.Core {
 						Parallel.For(0, imageEntries.Count, new ParallelOptions { CancellationToken = cancelationTokenSource.Token, MaxDegreeOfParallelism = matchingParallelism }, compareAction);
 					}
 					else {
-						for (int i = 0; i < imageEntries.Count; i++)
+						// Like the linear video path: the sequential loop must check the
+						// token itself, or Stop is ignored until every image is compared.
+						for (int i = 0; i < imageEntries.Count && !cancelationTokenSource.IsCancellationRequested; i++)
 							compareAction(i);
 					}
 				}
@@ -2368,7 +2506,7 @@ namespace VDF.Core {
 					else {
 						Interlocked.Increment(ref dropped);
 						if (Settings.ExtendedFFToolsLogging)
-							Logger.Instance.Info($"[Partial] Visual gate dropped {System.IO.Path.GetFileName(videos[a.clipIdx].Path)} in {System.IO.Path.GetFileName(videos[a.sourceIdx].Path)}: visualSim={visualSim:P1} (threshold {Settings.PartialClipVisualThreshold:P0})");
+							Logger.Instance.Info($"[Partial] Visual gate dropped '{System.IO.Path.GetFileName(videos[a.clipIdx].Path)}' in '{System.IO.Path.GetFileName(videos[a.sourceIdx].Path)}': visualSim={visualSim:P1} (threshold {Settings.PartialClipVisualThreshold:P0})");
 					}
 					IncrementProgress(System.IO.Path.GetFileName(videos[a.clipIdx].Path));
 				});
@@ -2690,12 +2828,37 @@ namespace VDF.Core {
 			}
 			catch (OperationCanceledException) {
 				// Stop pressed mid-validation: StartCompare sees the cancelled token and
-				// aborts, so the partially validated groups never reach the user.
+				// either aborts or, with KeepPartialResultsOnStop, shows the groups as they
+				// stand (each split above is applied whole, so no group is half-split).
 				return;
 			}
 
 			if (groupsSplit > 0 || groupsSkipped > 0)
 				Logger.Instance.Info($"Daisy-chain validation: split {groupsSplit} group(s), removed {itemsRemoved} singleton item(s){(groupsSkipped > 0 ? $", skipped {groupsSkipped} oversized group(s)" : string.Empty)}");
+		}
+
+		/// <summary>
+		/// With <see cref="Settings.ExcludeHardLinks"/> on, settles hard links in the final
+		/// groups. The per-pair gate in the main compare only stops a direct link-to-link pair:
+		/// two links that each match a third file still land in that file's group (union by
+		/// transitivity), the daisy-chain split re-clusters with no gate at all, and the
+		/// partial-clip passes (audio and AI) never check. Running once over the final groups
+		/// covers every mode the same way.
+		/// A group made only of links of one file is dropped. Otherwise every entry stays, so
+		/// the user can pick which name to keep, and links of one file share a
+		/// <see cref="DuplicateItem.HardLinkSetId"/> (across groups too) plus the file's link
+		/// count; the GUI warns at delete time that removing some links frees no space.
+		/// </summary>
+		internal void ResolveHardLinkedDuplicates() {
+			if (!Settings.ExcludeHardLinks || Duplicates.Count == 0)
+				return;
+			var outcome = HardLinkSets.Resolve(Duplicates.ToList(), HardLinkSets.ReadFromDisk);
+			foreach (var item in outcome.Dropped)
+				Duplicates.Remove(item);
+			if (outcome.GroupsDropped > 0)
+				Logger.Instance.Info($"Exclude hard links: dropped {outcome.GroupsDropped} group(s) made only of hard links of one file ({outcome.Dropped.Count} entries)");
+			if (outcome.LinkSets > 0)
+				Logger.Instance.Info($"Exclude hard links: {outcome.LinkedEntries} listed entr{(outcome.LinkedEntries == 1 ? "y is a hard link" : "ies are hard links")} of {outcome.LinkSets} file(s); deleting only some links of a file frees no space");
 		}
 
 		void LogGroupStatistics() {
@@ -2934,6 +3097,13 @@ namespace VDF.Core {
 			int lastNotified = 0;
 			int loaded = 0, placeholders = 0, skippedMissing = 0;
 			Logger.Instance.Info($"Thumbnail loading: starting for {total} item(s).");
+
+			// Loading runs on the scan's token so that starting a new scan cancels it. A scan
+			// finished by Stop leaves that token cancelled, and the loading then quit before
+			// the first item: partial results showed no thumbnails at all. A finished scan has
+			// nothing left to stop, so load on a fresh token.
+			if (!isScanning && cancelationTokenSource.IsCancellationRequested)
+				cancelationTokenSource = new CancellationTokenSource();
 
 			var totalSw = Stopwatch.StartNew();
 			var sw = Stopwatch.StartNew();
@@ -3207,18 +3377,22 @@ namespace VDF.Core {
 
 		public void Stop() {
 			Logger.Instance.Info("Scan stopped by user");
-			if (isScanning)
+			if (isScanning) {
 				cancelationTokenSource.Cancel();
-			// Cancel before resuming: workers parked in WaitWhilePaused observe the
-			// cancelled token and throw instead of waking up and fully processing one
-			// more file each (with a dead token that would poison its results).
-			if (pauseTokenSource.IsPaused)
-				Resume();
+				// Cancel before resuming: workers parked in WaitWhilePaused observe the
+				// cancelled token and throw instead of waking up and fully processing one
+				// more file each (with a dead token that would poison its results).
+				if (pauseTokenSource.IsPaused)
+					Resume();
+			}
 			else
 				// No scan task is alive to observe the cancellation, so nothing would ever
 				// raise ScanAborted. A frontend that still believes a scan is running (its
 				// Stop was clickable) would otherwise wait on its busy overlay forever (#821)
-				// — tell it the scan is over so it can reset.
+				// — tell it the scan is over so it can reset. (This else once drifted onto
+				// the pause check, raising ScanAborted on every unpaused Stop of a LIVE scan:
+				// the UI reset while workers were still winding down, and a stop that keeps
+				// partial results would have been reported as aborted before its ScanDone.)
 				ScanAborted?.Invoke(this, new EventArgs());
 		}
 	}

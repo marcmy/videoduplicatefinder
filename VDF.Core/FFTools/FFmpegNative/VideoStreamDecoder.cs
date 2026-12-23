@@ -14,20 +14,40 @@
 // */
 //
 
+using System.Collections.Generic;
 using System.Diagnostics;
 using FFmpeg.AutoGen;
 
 namespace VDF.Core.FFTools.FFmpegNative {
+	readonly struct DecodedFrameTiming {
+		public DecodedFrameTiming(long seekMs, long decodeMs, long transferMs, int hardwareTransfers) {
+			SeekMs = seekMs;
+			DecodeMs = decodeMs;
+			TransferMs = transferMs;
+			HardwareTransfers = hardwareTransfers;
+		}
+
+		public long SeekMs { get; }
+		public long DecodeMs { get; }
+		public long TransferMs { get; }
+		public int HardwareTransfers { get; }
+	}
+
+	enum FrameTransferMode {
+		TransferHardwareFrame,
+		KeepHardwareFrame
+	}
+
 	unsafe class VideoStreamDecoder : IDisposable {
-		AVCodecContext* _pCodecContext;
-		AVFormatContext* _pFormatContext;
-		AVFrame* _pFrame;
-		AVPacket* _pPacket;
-		AVFrame* _pReceivedFrame;
-		readonly int _streamIndex;
-		readonly AVIOInterruptCB_callback _interruptCbDelegate;
-		readonly long _timeoutTicks;
-		long _deadlineTicks;
+		private AVCodecContext* _pCodecContext;
+		private AVFormatContext* _pFormatContext;
+		private AVFrame* _pFrame;
+		private AVPacket* _pPacket;
+		private AVFrame* _pReceivedFrame;
+		private readonly int _streamIndex;
+		private readonly AVIOInterruptCB_callback _interruptCbDelegate;
+		private readonly int _timeoutMs;
+		private long _deadlineTicks;
 
 		public VideoStreamDecoder(string url, AVHWDeviceType HWDeviceType = AVHWDeviceType.AV_HWDEVICE_TYPE_NONE, int timeoutMs = 15_000) {
 			_pFormatContext = ffmpeg.avformat_alloc_context();
@@ -37,13 +57,7 @@ namespace VDF.Core.FFTools.FFmpegNative {
 			// Set up an interrupt callback so FFmpeg aborts blocking I/O when the
 			// timeout expires.  This lets Dispose() run normally and release the
 			// file handle — unlike killing a thread, which would leak it.
-			// The deadline is re-armed at the start of every TryDecodeFrame: the same
-			// decoder serves all sampled positions of a file (batch extraction), and a
-			// single construction-time deadline made the TOTAL decode time of the batch
-			// count against one 15 s budget — long/slow files tripped the interrupt
-			// halfway through and every remaining position failed to CLI fallback.
-			_timeoutTicks = (long)(timeoutMs / 1000.0 * Stopwatch.Frequency);
-			_deadlineTicks = Stopwatch.GetTimestamp() + _timeoutTicks;
+			_timeoutMs = timeoutMs;
 			_interruptCbDelegate = _ => Stopwatch.GetTimestamp() > _deadlineTicks ? 1 : 0;
 			_pFormatContext->interrupt_callback = new AVIOInterruptCB { callback = _interruptCbDelegate };
 
@@ -54,30 +68,38 @@ namespace VDF.Core.FFTools.FFmpegNative {
 			// Sync the field with the local before checking the result so the finalizer
 			// does not later see a dangling pointer if the open fails.
 			var pFormatContext = _pFormatContext;
+			ResetTimeout();
 			int openRet = ffmpeg.avformat_open_input(&pFormatContext, url, null, null);
 			_pFormatContext = pFormatContext;
-			openRet.ThrowExceptionIfError();
-			ffmpeg.avformat_find_stream_info(_pFormatContext, null).ThrowExceptionIfError();
+			openRet.ThrowExceptionIfError("avformat_open_input");
+			ResetTimeout();
+			ffmpeg.avformat_find_stream_info(_pFormatContext, null).ThrowExceptionIfError("avformat_find_stream_info");
 			AVCodec* codec = null;
 
 			_streamIndex = ffmpeg.av_find_best_stream(_pFormatContext,
-				AVMediaType.AVMEDIA_TYPE_VIDEO, -1, -1, &codec, 0).ThrowExceptionIfError();
+				AVMediaType.AVMEDIA_TYPE_VIDEO, -1, -1, &codec, 0).ThrowExceptionIfError("av_find_best_stream(video)");
 			_pCodecContext = ffmpeg.avcodec_alloc_context3(codec);
 			if (_pCodecContext == null)
 				throw new FFInvalidExitCodeException("Failed to allocate AVCodecContext.");
-			if (HWDeviceType != AVHWDeviceType.AV_HWDEVICE_TYPE_NONE)
-				ffmpeg.av_hwdevice_ctx_create(&_pCodecContext->hw_device_ctx, HWDeviceType, null, null, 0).ThrowExceptionIfError();
-			ffmpeg.avcodec_parameters_to_context(_pCodecContext, _pFormatContext->streams[_streamIndex]->codecpar).ThrowExceptionIfError();
-			ffmpeg.avcodec_open2(_pCodecContext, codec, null).ThrowExceptionIfError();
+			if (HWDeviceType != AVHWDeviceType.AV_HWDEVICE_TYPE_NONE) {
+				// D3D11VA decoders share one device (see SharedHardwareDevice); the context
+				// owns this reference and avcodec_free_context releases it.
+				_pCodecContext->hw_device_ctx = SharedHardwareDevice.Acquire(HWDeviceType);
+			}
+			ffmpeg.avcodec_parameters_to_context(_pCodecContext, _pFormatContext->streams[_streamIndex]->codecpar).ThrowExceptionIfError("avcodec_parameters_to_context");
+			if (HWDeviceType != AVHWDeviceType.AV_HWDEVICE_TYPE_NONE &&
+				ShouldAllowHardwareProfileMismatch(_pCodecContext->codec_id, _pCodecContext->profile))
+				_pCodecContext->hwaccel_flags |= ffmpeg.AV_HWACCEL_FLAG_ALLOW_PROFILE_MISMATCH;
+			ResetTimeout();
+			ffmpeg.avcodec_open2(_pCodecContext, codec, null).ThrowExceptionIfError("avcodec_open2");
 
 			CodecName = ffmpeg.avcodec_get_name(codec->id);
 			AVCodecParameters* codecpar = _pFormatContext->streams[_streamIndex]->codecpar;
+			CodecProfile = codecpar->profile;
 			AVPacketSideData* matrixSideData = ffmpeg.av_packet_side_data_get(codecpar->coded_side_data, codecpar->nb_coded_side_data,
 				AVPacketSideDataType.AV_PKT_DATA_DISPLAYMATRIX);
 			if (matrixSideData != null && matrixSideData->size >= 9 * sizeof(int))
 				StreamOrientation = FrameOrientation.FromDisplayMatrix(new ReadOnlySpan<int>(matrixSideData->data, 9));
-			// Container-level pixel aspect ratio for anamorphic content; 0/1 when unknown.
-			StreamSampleAspectRatio = _pFormatContext->streams[_streamIndex]->sample_aspect_ratio;
 			FrameSize = new Size(_pCodecContext->width, _pCodecContext->height);
 			if (FrameSize.Width <= 0 || FrameSize.Height <= 0)
 				throw new FFInvalidExitCodeException($"Invalid frame dimensions {FrameSize.Width}x{FrameSize.Height}.");
@@ -99,13 +121,10 @@ namespace VDF.Core.FFTools.FFmpegNative {
 		}
 
 		public string CodecName { get; }
-		/// <summary>The stream's display matrix, as far as it says how to turn the picture (#910).</summary>
+		/// <summary>Stream profile as probed (an <c>AV_PROFILE_*</c> value, -99 when unknown).</summary>
+		internal int CodecProfile { get; }
 		public FrameOrientation StreamOrientation { get; }
 
-		/// <summary>
-		/// How to turn <paramref name="frame"/> upright: its own display matrix when the decoder
-		/// attached one (EXIF orientation of a still, a per-frame matrix), else the stream's.
-		/// </summary>
 		public FrameOrientation GetOrientation(AVFrame frame) {
 			AVFrameSideData* sideData = ffmpeg.av_frame_get_side_data(&frame, AVFrameSideDataType.AV_FRAME_DATA_DISPLAYMATRIX);
 			if (sideData != null && sideData->size >= 9 * sizeof(int))
@@ -115,14 +134,255 @@ namespace VDF.Core.FFTools.FFmpegNative {
 		public Size FrameSize { get; }
 		public AVPixelFormat PixelFormat { get; }
 		public bool IsHardwareDecode { get; }
-		public AVRational StreamSampleAspectRatio { get; }
+		/// <summary>The ID3D11Device this decoder decodes on (zero unless D3D11VA).</summary>
+		internal nint D3D11DevicePointer => _pCodecContext == null ? 0 : SharedHardwareDevice.GetD3D11Device(_pCodecContext->hw_device_ctx);
+
+		/// <summary>Demuxer short name list, e.g. "mov,mp4,m4a,3gp,3g2,mj2" or "matroska,webm".</summary>
+		internal string FormatName =>
+			_pFormatContext != null && _pFormatContext->iformat != null
+				? System.Runtime.InteropServices.Marshal.PtrToStringAnsi((IntPtr)_pFormatContext->iformat->name) ?? string.Empty
+				: string.Empty;
+
+		/// <summary>First timestamp of the video stream in stream time base (0 when unknown).</summary>
+		internal long StreamStartPts {
+			get {
+				long start = _pFormatContext->streams[_streamIndex]->start_time;
+				return start == ffmpeg.AV_NOPTS_VALUE ? 0 : start;
+			}
+		}
+
+		/// <summary>Container start time in seconds (AVFormatContext.start_time; 0 when unknown).</summary>
+		internal double FormatStartSeconds =>
+			_pFormatContext->start_time == ffmpeg.AV_NOPTS_VALUE ? 0 : _pFormatContext->start_time / (double)ffmpeg.AV_TIME_BASE;
+
+		/// <summary>Nominal duration of one video frame in seconds (0 when the stream reports no rate).</summary>
+		internal double NominalFrameDurationSeconds {
+			get {
+				AVStream* st = _pFormatContext->streams[_streamIndex];
+				AVRational rate = st->avg_frame_rate.num > 0 && st->avg_frame_rate.den > 0 ? st->avg_frame_rate : st->r_frame_rate;
+				return rate.num > 0 && rate.den > 0 ? rate.den / (double)rate.num : 0;
+			}
+		}
+
+		bool _keyframePacketPending;
+
+		/// <summary>Size in bytes of the keyframe packet found by the last <see cref="TrySeekKeyframePacket"/>.</summary>
+		internal int LastKeyframePacketSize { get; private set; }
+
 		/// <summary>
-		/// True when the container carries stream groups (e.g. the HEIF tile grid of an Apple
-		/// photo). av_find_best_stream can only pick a single coded stream — for a tiled photo
-		/// that is one 512x512 tile or an auxiliary depth/gain-map stream, never the assembled
-		/// picture, so callers decoding such images must use the FFmpeg process instead (#869).
+		/// Seeks backward to <paramref name="targetPts"/> (stream time base, absolute) and reads
+		/// up to the first video packet flagged AV_PKT_FLAG_KEY, which stays pending for
+		/// <see cref="TryDecodePendingKeyframe"/>. Only that packet's bytes are read off disk
+		/// (plus any interleaved audio around it) instead of everything up to the target - the
+		/// difference between seconds and minutes per file on spinning disks. The packet's
+		/// timestamp (pts, else dts) and byte position identify the keyframe without decoding it.
 		/// </summary>
+		internal bool TrySeekKeyframePacket(long targetPts, out long packetPts, out long packetDts, out long packetPos) {
+			DiscardPendingKeyframe();
+			packetPts = packetDts = ffmpeg.AV_NOPTS_VALUE;
+			packetPos = -1;
+			ResetTimeout();
+			if (ffmpeg.av_seek_frame(_pFormatContext, _streamIndex, targetPts, ffmpeg.AVSEEK_FLAG_BACKWARD) < 0)
+				return false;
+			ffmpeg.avcodec_flush_buffers(_pCodecContext);
+			_pCodecContext->skip_frame = AVDiscard.AVDISCARD_DEFAULT;
+
+			// Interleaved audio/subtitle packets (and, rarely, a non-key packet the demuxer
+			// returns first) are skipped; a sane seek reaches the keyframe within a few reads.
+			const int maxPackets = 256;
+			for (int read = 0; read < maxPackets; read++) {
+				ffmpeg.av_packet_unref(_pPacket);
+				ResetTimeout();
+				int error = ffmpeg.av_read_frame(_pFormatContext, _pPacket);
+				if (error == ffmpeg.AVERROR_EOF)
+					break;
+				if (error == ffmpeg.AVERROR_INVALIDDATA)
+					continue;
+				error.ThrowExceptionIfError("av_read_frame while seeking a keyframe");
+				if (_pPacket->stream_index != _streamIndex || (_pPacket->flags & ffmpeg.AV_PKT_FLAG_KEY) == 0)
+					continue;
+				packetPts = _pPacket->pts != ffmpeg.AV_NOPTS_VALUE ? _pPacket->pts : _pPacket->dts;
+				packetDts = _pPacket->dts;
+				packetPos = _pPacket->pos;
+				LastKeyframePacketSize = _pPacket->size;
+				_keyframePacketPending = true;
+				return true;
+			}
+			ffmpeg.av_packet_unref(_pPacket);
+			return false;
+		}
+
+		internal void DiscardPendingKeyframe() {
+			if (_keyframePacketPending)
+				ffmpeg.av_packet_unref(_pPacket);
+			_keyframePacketPending = false;
+		}
+
+		/// <summary>
+		/// Decodes the packet found by <see cref="TrySeekKeyframePacket"/>: sends exactly that
+		/// keyframe and drains the decoder so the picture comes out without waiting for B-frame
+		/// reordering. The frame stays a hardware frame when decoded on the GPU (see
+		/// <see cref="TransferCurrentFrame"/>). The next seek's avcodec_flush_buffers leaves
+		/// the draining state again.
+		/// </summary>
+		internal bool TryDecodePendingKeyframe(out AVFrame frame, out long framePts) {
+			ffmpeg.av_frame_unref(_pFrame);
+			ffmpeg.av_frame_unref(_pReceivedFrame);
+			frame = *_pFrame;
+			framePts = ffmpeg.AV_NOPTS_VALUE;
+			if (!_keyframePacketPending)
+				return false;
+			_keyframePacketPending = false;
+			ResetTimeout();
+			int sendError = ffmpeg.avcodec_send_packet(_pCodecContext, _pPacket);
+			ffmpeg.av_packet_unref(_pPacket);
+			if (sendError == ffmpeg.AVERROR_INVALIDDATA)
+				return false;
+			sendError.ThrowExceptionIfError("avcodec_send_packet while decoding a keyframe");
+
+			ResetTimeout();
+			int drainError = ffmpeg.avcodec_send_packet(_pCodecContext, null);
+			if (drainError < 0 && drainError != ffmpeg.AVERROR_EOF)
+				drainError.ThrowExceptionIfError("avcodec_send_packet(NULL) while decoding a keyframe");
+			while (true) {
+				ResetTimeout();
+				int receiveError = ffmpeg.avcodec_receive_frame(_pCodecContext, _pFrame);
+				if (receiveError == 0)
+					break;
+				if (receiveError == ffmpeg.AVERROR_EOF || receiveError == ffmpeg.AVERROR(ffmpeg.EAGAIN) || receiveError == ffmpeg.AVERROR_INVALIDDATA)
+					return false;
+				receiveError.ThrowExceptionIfError("avcodec_receive_frame while decoding a keyframe");
+			}
+			framePts = GetFrameTimestamp(_pFrame);
+			frame = *_pFrame;
+			return true;
+		}
+
+		/// <summary>
+		/// Decodes only the keyframe at or before <paramref name="offsetFromStart"/> (measured from
+		/// the stream's first timestamp); see <see cref="TrySeekKeyframePacket"/>.
+		/// </summary>
+		internal bool TryDecodeKeyframeAtOrBefore(TimeSpan offsetFromStart, out AVFrame frame, out long keyframePts) {
+			frame = default;
+			keyframePts = ffmpeg.AV_NOPTS_VALUE;
+			if (!TrySeekKeyframePacket(StreamStartPts + ToStreamPts(offsetFromStart), out _, out _, out _))
+				return false;
+			return TryDecodePendingKeyframe(out frame, out keyframePts);
+		}
+
+		internal AVRational StreamTimeBase => _pFormatContext->streams[_streamIndex]->time_base;
+		internal AVRational StreamSampleAspectRatio => _pFormatContext->streams[_streamIndex]->sample_aspect_ratio;
 		public bool HasStreamGroups => _pFormatContext != null && _pFormatContext->nb_stream_groups > 0;
+
+		void ResetTimeout() {
+			_deadlineTicks = Stopwatch.GetTimestamp() + (long)(_timeoutMs / 1000.0 * Stopwatch.Frequency);
+		}
+
+		long ToStreamPts(TimeSpan position) {
+			AVRational timebase = _pFormatContext->streams[_streamIndex]->time_base;
+			double ptsPerSecond = (double)timebase.den / timebase.num;
+			return Convert.ToInt64(position.TotalSeconds * ptsPerSecond);
+		}
+
+		static long GetFrameTimestamp(AVFrame* frame) {
+			return frame->best_effort_timestamp != ffmpeg.AV_NOPTS_VALUE
+				? frame->best_effort_timestamp
+				: frame->pts;
+		}
+
+		static bool FrameSatisfiesTarget(long framePts, long targetPts) {
+			return framePts == ffmpeg.AV_NOPTS_VALUE || framePts >= targetPts;
+		}
+
+		static bool IsHardwarePixelFormat(AVPixelFormat pixelFormat) {
+			if (pixelFormat < 0 || pixelFormat >= AVPixelFormat.AV_PIX_FMT_NB)
+				return false;
+
+			AVPixFmtDescriptor* descriptor = ffmpeg.av_pix_fmt_desc_get(pixelFormat);
+			return descriptor != null && (descriptor->flags & ffmpeg.AV_PIX_FMT_FLAG_HWACCEL) != 0;
+		}
+
+		internal static bool IsHardwareFrame(AVFrame frame) => IsHardwarePixelFormat((AVPixelFormat)frame.format);
+
+		AVFrame TransferFrameIfNeeded(out long transferMs, out int hardwareTransfers) {
+			transferMs = 0;
+			hardwareTransfers = 0;
+			if (_pCodecContext->hw_device_ctx == null || !IsHardwarePixelFormat((AVPixelFormat)_pFrame->format))
+				return *_pFrame;
+
+			ffmpeg.av_frame_unref(_pReceivedFrame);
+			var transferSw = Stopwatch.StartNew();
+			ResetTimeout();
+			ffmpeg.av_hwframe_transfer_data(_pReceivedFrame, _pFrame, 0).ThrowExceptionIfError($"av_hwframe_transfer_data({(AVPixelFormat)_pFrame->format})");
+			ffmpeg.av_frame_copy_props(_pReceivedFrame, _pFrame);
+			transferMs = transferSw.ElapsedMilliseconds;
+			hardwareTransfers = 1;
+			return *_pReceivedFrame;
+		}
+
+		/// <summary>
+		/// Downloads the most recently decoded frame (one returned with
+		/// <see cref="FrameTransferMode.KeepHardwareFrame"/>) to system memory, for callers
+		/// that fall back to CPU processing after inspecting the hardware frame.
+		/// </summary>
+		internal AVFrame TransferCurrentFrame() => TransferFrameIfNeeded(out _, out _);
+
+		internal const string DisableBaselineHardwareDecodeEnvVar = "VDF_DISABLE_H264_BASELINE_HWACCEL";
+
+		/// <summary>
+		/// FFmpeg's DXVA2/D3D11VA hwaccel accepts H.264 only as Constrained Baseline, Main or High
+		/// and rejects plain Baseline (constraint_set1 = 0) — the profile many phone and hardware
+		/// encoders write — so those files failed hwaccel setup and silently decoded on the CPU.
+		/// The features that distinguish plain Baseline (FMO, ASO, redundant slices) are virtually
+		/// never used outside conformance streams; GPU decode of such files is bit-identical to
+		/// the software decoder. Extended profile and other codecs keep the strict check.
+		/// Opt out with VDF_DISABLE_H264_BASELINE_HWACCEL=1.
+		/// </summary>
+		internal static bool ShouldAllowHardwareProfileMismatch(AVCodecID codecId, int profile) =>
+			codecId == AVCodecID.AV_CODEC_ID_H264
+			&& profile == ffmpeg.AV_PROFILE_H264_BASELINE
+			&& !IsEnvFlagSet(DisableBaselineHardwareDecodeEnvVar);
+
+		internal const string DisableNonReferenceSkipEnvVar = "VDF_DISABLE_NONREF_SKIP";
+		static readonly bool SkipNonReferenceBeforeTarget = !IsEnvFlagSet(DisableNonReferenceSkipEnvVar);
+
+		static bool IsEnvFlagSet(string name) {
+			string? value = Environment.GetEnvironmentVariable(name);
+			return value != null
+				&& (value == "1"
+					|| value.Equals("true", StringComparison.OrdinalIgnoreCase)
+					|| value.Equals("yes", StringComparison.OrdinalIgnoreCase)
+					|| value.Equals("on", StringComparison.OrdinalIgnoreCase));
+		}
+
+		/// <summary>
+		/// Seeking lands on the keyframe before the target and every frame up to the target
+		/// is decoded (often 100+ frames per sample). A non-reference frame whose timestamp
+		/// is before the target can never be returned (only frames at/after the target are)
+		/// and no other frame depends on it, so the decoder may skip it outright. This is
+		/// lossless — the returned frame is identical — and with a typical B-frame GOP it
+		/// removes a large share of the decode work on both hardware and CPU decoders.
+		/// Packets at/after the target (or without a timestamp) are always fully decoded.
+		/// </summary>
+		void ApplySkipPolicyForPacket(long targetPts) {
+			if (!SkipNonReferenceBeforeTarget)
+				return;
+			long packetPts = _pPacket->pts;
+			_pCodecContext->skip_frame = packetPts != ffmpeg.AV_NOPTS_VALUE && packetPts < targetPts
+				? AVDiscard.AVDISCARD_NONREF
+				: AVDiscard.AVDISCARD_DEFAULT;
+		}
+
+		void SeekTo(long targetPts, out long seekMs) {
+			var seekSw = Stopwatch.StartNew();
+			ResetTimeout();
+			if (ffmpeg.av_seek_frame(_pFormatContext, _streamIndex, targetPts, ffmpeg.AVSEEK_FLAG_BACKWARD) < 0) {
+				ResetTimeout();
+				ffmpeg.av_seek_frame(_pFormatContext, _streamIndex, targetPts, ffmpeg.AVSEEK_FLAG_ANY).ThrowExceptionIfError("av_seek_frame(any fallback)");
+			}
+			ffmpeg.avcodec_flush_buffers(_pCodecContext);
+			seekMs = seekSw.ElapsedMilliseconds;
+		}
 
 		protected virtual void Dispose(bool disposing) {
 			ReleaseUnmanaged();
@@ -168,125 +428,265 @@ namespace VDF.Core.FFTools.FFmpegNative {
 		}
 
 		public bool TryDecodeFrame(out AVFrame frame, TimeSpan position) {
-			// Fresh timeout budget per position — see the constructor note.
-			_deadlineTicks = Stopwatch.GetTimestamp() + _timeoutTicks;
+			return TryDecodeFrame(out frame, position, out _);
+		}
+
+		internal bool TryDecodeFrame(out AVFrame frame, TimeSpan position, out DecodedFrameTiming timing) {
+			return TryDecodeFrame(out frame, position, out timing, FrameTransferMode.TransferHardwareFrame);
+		}
+
+		internal bool TryDecodeFrame(out AVFrame frame, TimeSpan position, out DecodedFrameTiming timing, FrameTransferMode transferMode) {
 			ffmpeg.av_frame_unref(_pFrame);
 			ffmpeg.av_frame_unref(_pReceivedFrame);
+			timing = new DecodedFrameTiming(0, 0, 0, 0);
 
-			AVRational timebase = _pFormatContext->streams[_streamIndex]->time_base;
-			double AV_TIME_BASE = (double)timebase.den / timebase.num;
-			long targetPts = Convert.ToInt64(position.TotalSeconds * AV_TIME_BASE);
-
-			// Only seek when a non-zero position is requested. Seeking to the start is at best a
-			// no-op and on single-frame image demuxers (image2/mjpeg) it overshoots the lone
-			// packet, leaving nothing to decode — which silently broke native still-image decode
-			// and forced a CLI fallback for every JPEG (native analogue of the #801 -ss-on-stills
-			// bug). For position 0 we just decode forward from the start, matching the CLI grabber.
-			if (targetPts > 0) {
-				if (ffmpeg.av_seek_frame(_pFormatContext, _streamIndex, targetPts, ffmpeg.AVSEEK_FLAG_BACKWARD) < 0)
-					ffmpeg.av_seek_frame(_pFormatContext, _streamIndex, targetPts, ffmpeg.AVSEEK_FLAG_ANY).ThrowExceptionIfError();
-
-				ffmpeg.avcodec_flush_buffers(_pCodecContext);
-			}
+			long targetPts = ToStreamPts(position);
+			long seekMs = 0;
+			// Seeking to zero can overshoot the sole packet in single-frame image
+			// demuxers. Decode forward from the start for position zero instead.
+			if (targetPts > 0)
+				SeekTo(targetPts, out seekMs);
 
 			// Decode forward from keyframe until we reach the target PTS.
 			// Cap iterations to prevent infinite loops on corrupt files.
 			const int maxIterations = 10_000;
+			var decodeSw = Stopwatch.StartNew();
+			bool foundTargetFrame = false;
 			// AVERROR_INVALIDDATA on the first read(s) after seek is normal: the demuxer
 			// can hand us partial packets between the seek target and the next keyframe.
 			// Skip them silently rather than tearing down the decoder and falling back
-			// to the CLI process — see issue #731. Cap so a truly corrupt file still bails.
+			// to the CLI process. Cap so a truly corrupt file still bails.
 			const int maxBadPackets = 64;
 			int badPacketCount = 0;
-			// Once the demuxer is exhausted we send a single null packet to put the decoder
-			// into draining mode. Intra single-frame codecs (e.g. MJPEG still images) buffer
-			// their only frame and emit it only after a flush; without draining that frame is
-			// never received and still-image decoding fails outright, forcing a CLI fallback
-			// (native analogue of the #801 -ss-on-stills bug).
+			// Once the demuxer is exhausted, flush the decoder once so buffered
+			// intra frames (notably single-frame MJPEG images) can be received.
 			bool draining = false;
+			// FFmpeg's send/receive contract: after sending a packet, read frames until
+			// avcodec_receive_frame returns EAGAIN, and only then send the next packet.
+			// Sending again while output is pending (a packet that yields several frames,
+			// or a decode error mid-packet) fails with EAGAIN ("Resource temporarily
+			// unavailable"), which used to abort the sample and retry it on the CPU and in
+			// process mode. needInput tracks whether the decoder has asked for more input.
+			bool needInput = true;
+			// _pPacket holds a packet the decoder refused with EAGAIN; resend it once the
+			// pending output has been drained (defensive: draining first should prevent it).
+			bool packetPending = false;
 			for (int iter = 0; iter < maxIterations; iter++) {
-				if (!draining) {
-					int error;
-					while (true) {
-						ffmpeg.av_packet_unref(_pPacket);
-						error = ffmpeg.av_read_frame(_pFormatContext, _pPacket);
-						if (error == ffmpeg.AVERROR_EOF) {
-							// No more packets — flush the decoder rather than giving up.
+				if (!draining && needInput) {
+					if (!packetPending) {
+						int error;
+						while (true) {
 							ffmpeg.av_packet_unref(_pPacket);
-							ffmpeg.avcodec_send_packet(_pCodecContext, null).ThrowExceptionIfError();
-							draining = true;
-							break;
-						}
-						if (error == ffmpeg.AVERROR_INVALIDDATA) {
-							if (++badPacketCount > maxBadPackets) {
-								frame = *_pFrame;
-								return false;
+							ResetTimeout();
+							error = ffmpeg.av_read_frame(_pFormatContext, _pPacket);
+							if (error == ffmpeg.AVERROR_EOF) {
+								ffmpeg.av_packet_unref(_pPacket);
+								ResetTimeout();
+								ffmpeg.avcodec_send_packet(_pCodecContext, null).ThrowExceptionIfError("avcodec_send_packet(NULL) while draining single frame");
+								draining = true;
+								break;
 							}
-							continue;
+							if (error == ffmpeg.AVERROR_INVALIDDATA) {
+								if (++badPacketCount > maxBadPackets) {
+									frame = *_pFrame;
+									timing = new DecodedFrameTiming(seekMs, decodeSw.ElapsedMilliseconds, 0, 0);
+									return false;
+								}
+								continue;
+							}
+							error.ThrowExceptionIfError("av_read_frame while decoding single frame");
+							if (_pPacket->stream_index == _streamIndex) break;
 						}
-						error.ThrowExceptionIfError();
-						if (_pPacket->stream_index == _streamIndex) break;
 					}
 
 					if (!draining) {
-						int sendErr;
-						try {
-							sendErr = ffmpeg.avcodec_send_packet(_pCodecContext, _pPacket);
+						ApplySkipPolicyForPacket(targetPts);
+						ResetTimeout();
+						int sendErr = ffmpeg.avcodec_send_packet(_pCodecContext, _pPacket);
+						if (sendErr == ffmpeg.AVERROR(ffmpeg.EAGAIN)) {
+							packetPending = true;
+							needInput = false;
 						}
-						finally {
+						else {
+							packetPending = false;
 							ffmpeg.av_packet_unref(_pPacket);
-						}
-						if (sendErr == ffmpeg.AVERROR_INVALIDDATA || sendErr == ffmpeg.AVERROR(ffmpeg.EINVAL)) {
-							if (++badPacketCount > maxBadPackets) {
-								frame = *_pFrame;
-								return false;
+							if (sendErr == ffmpeg.AVERROR_INVALIDDATA || sendErr == ffmpeg.AVERROR(ffmpeg.EINVAL)) {
+								if (++badPacketCount > maxBadPackets) {
+									frame = *_pFrame;
+									timing = new DecodedFrameTiming(seekMs, decodeSw.ElapsedMilliseconds, 0, 0);
+									return false;
+								}
+								// The bad packet may still have produced output; collect it before
+								// sending more.
+								needInput = false;
 							}
-							continue;
+							else {
+								sendErr.ThrowExceptionIfError("avcodec_send_packet while decoding single frame");
+							}
 						}
-						sendErr.ThrowExceptionIfError();
 					}
 				}
 
+				ResetTimeout();
 				int recvErr = ffmpeg.avcodec_receive_frame(_pCodecContext, _pFrame);
 				if (recvErr == ffmpeg.AVERROR(ffmpeg.EAGAIN)) {
-					// In draining mode EAGAIN cannot occur; if it somehow does, the decoder
-					// has nothing left to give, so bail rather than spin to maxIterations.
 					if (draining) {
 						frame = *_pFrame;
+						timing = new DecodedFrameTiming(seekMs, decodeSw.ElapsedMilliseconds, 0, 0);
 						return false;
 					}
+					needInput = true;
 					continue;
 				}
-				if (recvErr < 0) { // includes AVERROR_EOF: decoder fully drained, no frame at target
+				if (recvErr == ffmpeg.AVERROR_EOF) {
 					frame = *_pFrame;
+					timing = new DecodedFrameTiming(seekMs, decodeSw.ElapsedMilliseconds, 0, 0);
 					return false;
 				}
+				if (recvErr == ffmpeg.AVERROR_INVALIDDATA) {
+					// A damaged frame; like a bad packet on the send side, skip it (bounded)
+					// and keep decoding towards the target.
+					if (++badPacketCount > maxBadPackets) {
+						frame = *_pFrame;
+						timing = new DecodedFrameTiming(seekMs, decodeSw.ElapsedMilliseconds, 0, 0);
+						return false;
+					}
+					needInput = false;
+					continue;
+				}
+				if (recvErr < 0)
+					recvErr.ThrowExceptionIfError("avcodec_receive_frame while decoding single frame");
 
-				// Check if we've reached or passed the target position
-				if (_pFrame->pts >= targetPts || _pFrame->pts == ffmpeg.AV_NOPTS_VALUE)
+				if (FrameSatisfiesTarget(GetFrameTimestamp(_pFrame), targetPts)) {
+					foundTargetFrame = true;
 					break;
+				}
 
-				// Not at target yet - discard this frame and decode the next
 				ffmpeg.av_frame_unref(_pFrame);
+				// More output may be ready from the same packet: keep receiving first.
+				needInput = false;
+			}
+			if (packetPending)
+				ffmpeg.av_packet_unref(_pPacket);
+
+			long decodeMs = decodeSw.ElapsedMilliseconds;
+			if (!foundTargetFrame) {
+				frame = *_pFrame;
+				timing = new DecodedFrameTiming(seekMs, decodeMs, 0, 0);
+				return false;
 			}
 
-			// Only download when the frame actually lives in GPU memory. Hardware
-			// decoders can silently fall back to software frames (unsupported
-			// profile/level); calling av_hwframe_transfer_data on those returns
-			// EINVAL and needlessly failed the whole file to the CLI fallback.
-			// Callers already read the source format from the frame itself when
-			// hardware decode was requested, so a software frame flows through fine.
-			if (_pCodecContext->hw_device_ctx != null && _pFrame->hw_frames_ctx != null) {
-				ffmpeg.av_hwframe_transfer_data(_pReceivedFrame, _pFrame, 0).ThrowExceptionIfError();
-				// The transfer copies only pixel data; frame properties live on the source
-				// hw frame and must be carried across explicitly. Notably sample_aspect_ratio,
-				// which the display-thumbnail path reads to widen anamorphic content — without
-				// this the SAR correction silently no-ops under hardware decode.
-				ffmpeg.av_frame_copy_props(_pReceivedFrame, _pFrame);
-				frame = *_pReceivedFrame;
-			}
-			else
+			if (transferMode == FrameTransferMode.KeepHardwareFrame) {
 				frame = *_pFrame;
+				timing = new DecodedFrameTiming(seekMs, decodeMs, 0, 0);
+				return true;
+			}
+
+			frame = TransferFrameIfNeeded(out long transferMs, out int hardwareTransfers);
+			timing = new DecodedFrameTiming(seekMs, decodeMs, transferMs, hardwareTransfers);
+
+			return true;
+		}
+
+		public bool TryDecodeFrames(IReadOnlyList<TimeSpan> sortedPositions, Action<TimeSpan, AVFrame, DecodedFrameTiming> handleFrame, out long seekMs) {
+			return TryDecodeFrames(sortedPositions, handleFrame, out seekMs, FrameTransferMode.TransferHardwareFrame);
+		}
+
+		internal bool TryDecodeFrames(IReadOnlyList<TimeSpan> sortedPositions, Action<TimeSpan, AVFrame, DecodedFrameTiming> handleFrame, out long seekMs, FrameTransferMode transferMode) {
+			seekMs = 0;
+			if (sortedPositions.Count == 0)
+				return true;
+
+			ffmpeg.av_frame_unref(_pFrame);
+			ffmpeg.av_frame_unref(_pReceivedFrame);
+
+			long[] targetPts = new long[sortedPositions.Count];
+			for (int i = 0; i < sortedPositions.Count; i++)
+				targetPts[i] = ToStreamPts(sortedPositions[i]);
+
+			SeekTo(targetPts[0], out seekMs);
+
+			int targetIndex = 0;
+			var decodeSw = Stopwatch.StartNew();
+			while (targetIndex < sortedPositions.Count) {
+				int error;
+				do {
+					ffmpeg.av_packet_unref(_pPacket);
+					ResetTimeout();
+					error = ffmpeg.av_read_frame(_pFormatContext, _pPacket);
+					if (error == ffmpeg.AVERROR_EOF) {
+						if (DrainDecoder(sortedPositions, targetPts, handleFrame, ref targetIndex, decodeSw, seekMs, transferMode))
+							return true;
+						return false;
+					}
+					error.ThrowExceptionIfError("av_read_frame while decoding graybyte batch");
+				} while (_pPacket->stream_index != _streamIndex);
+
+				try {
+					ApplySkipPolicyForPacket(targetPts[targetIndex]);
+					ResetTimeout();
+					ffmpeg.avcodec_send_packet(_pCodecContext, _pPacket).ThrowExceptionIfError("avcodec_send_packet while decoding graybyte batch");
+				}
+				finally {
+					ffmpeg.av_packet_unref(_pPacket);
+				}
+
+				if (DrainReceivedFrames(sortedPositions, targetPts, handleFrame, ref targetIndex, decodeSw, seekMs, transferMode))
+					return true;
+			}
+
+			return true;
+		}
+
+		bool DrainDecoder(IReadOnlyList<TimeSpan> sortedPositions, long[] targetPts, Action<TimeSpan, AVFrame, DecodedFrameTiming> handleFrame, ref int targetIndex, Stopwatch decodeSw, long seekMs, FrameTransferMode transferMode) {
+			ResetTimeout();
+			int error = ffmpeg.avcodec_send_packet(_pCodecContext, null);
+			if (error < 0 && error != ffmpeg.AVERROR_EOF)
+				error.ThrowExceptionIfError("avcodec_send_packet(NULL) while draining decoder");
+			return DrainReceivedFrames(sortedPositions, targetPts, handleFrame, ref targetIndex, decodeSw, seekMs, transferMode);
+		}
+
+		bool DrainReceivedFrames(IReadOnlyList<TimeSpan> sortedPositions, long[] targetPts, Action<TimeSpan, AVFrame, DecodedFrameTiming> handleFrame, ref int targetIndex, Stopwatch decodeSw, long seekMs, FrameTransferMode transferMode) {
+			while (targetIndex < sortedPositions.Count) {
+				ResetTimeout();
+				int error = ffmpeg.avcodec_receive_frame(_pCodecContext, _pFrame);
+				if (error == ffmpeg.AVERROR(ffmpeg.EAGAIN) || error == ffmpeg.AVERROR_EOF)
+					return false;
+				error.ThrowExceptionIfError("avcodec_receive_frame while draining decoder");
+
+				long framePts = GetFrameTimestamp(_pFrame);
+				if (FrameSatisfiesTarget(framePts, targetPts[targetIndex])) {
+					long decodeMs = decodeSw.ElapsedMilliseconds;
+					AVFrame frame;
+					long transferMs;
+					int hardwareTransfers;
+					if (transferMode == FrameTransferMode.KeepHardwareFrame) {
+						frame = *_pFrame;
+						transferMs = 0;
+						hardwareTransfers = 0;
+					}
+					else {
+						frame = TransferFrameIfNeeded(out transferMs, out hardwareTransfers);
+					}
+					long emittedSeekMs = targetIndex == 0 ? seekMs : 0;
+					long emittedDecodeMs = decodeMs;
+					long emittedTransferMs = transferMs;
+					int emittedHardwareTransfers = hardwareTransfers;
+					do {
+						handleFrame(sortedPositions[targetIndex], frame, new DecodedFrameTiming(emittedSeekMs, emittedDecodeMs, emittedTransferMs, emittedHardwareTransfers));
+						targetIndex++;
+						emittedSeekMs = 0;
+						emittedDecodeMs = 0;
+						emittedTransferMs = 0;
+						emittedHardwareTransfers = 0;
+					} while (targetIndex < sortedPositions.Count && FrameSatisfiesTarget(framePts, targetPts[targetIndex]));
+
+					decodeSw.Restart();
+				}
+
+				ffmpeg.av_frame_unref(_pFrame);
+				ffmpeg.av_frame_unref(_pReceivedFrame);
+			}
 
 			return true;
 		}

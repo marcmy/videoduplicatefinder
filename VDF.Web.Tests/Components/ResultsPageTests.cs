@@ -160,7 +160,7 @@ public sealed class ResultsPageTests : BunitContext {
 			Assert.Equal("Container", page.Find(".metadata-section th").TextContent);
 
 			// Untick the filter: the shared creation_time shows too, unmarked.
-			page.Find(".metadata-toolbar input").Change(false);
+			await page.Find(".metadata-toolbar input").ChangeAsync(false);
 			Assert.Equal(2, page.FindAll(".metadata-table th[scope=row]").Count);
 			Assert.Single(page.FindAll("td.metadata-odd"));
 		}
@@ -180,11 +180,11 @@ public sealed class ResultsPageTests : BunitContext {
 
 			var gone = page.FindAll(".metadata-table thead th").Single(th => th.TextContent.Contains("gone.mov"));
 			Assert.Contains("file not available", gone.TextContent);
-			page.FindAll(".metadata-table thead input").Single(i => i.GetAttribute("aria-label") == "Select wrong1.mov").Change(true);
+			await page.FindAll(".metadata-table thead input").Single(i => i.GetAttribute("aria-label") == "Select wrong1.mov").ChangeAsync(true);
 			Assert.Contains("1 selected", page.Markup);
 			Assert.Contains("selected", page.FindAll(".dup-card").Single(c => c.TextContent.Contains("wrong1.mov")).ClassName);
 
-			page.Find("#metadata-modal").KeyDown(new Microsoft.AspNetCore.Components.Web.KeyboardEventArgs { Key = "Escape" });
+			await page.Find("#metadata-modal").KeyDownAsync(new Microsoft.AspNetCore.Components.Web.KeyboardEventArgs { Key = "Escape" });
 			Assert.Empty(page.FindAll("#metadata-modal"));
 		}
 		finally { MetadataLookup.Reader = VDF.Core.Utils.FileMetadata.Read; }

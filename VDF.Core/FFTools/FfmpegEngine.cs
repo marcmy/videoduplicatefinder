@@ -1,190 +1,276 @@
-// /*
-//     Copyright (C) 2026 0x90d
-//     This file is part of VideoDuplicateFinder
-//     VideoDuplicateFinder is free software: you can redistribute it and/or modify
-//     it under the terms of the GNU Affero General Public License as published by
-//     the Free Software Foundation, either version 3 of the License, or
-//     (at your option) any later version.
-//     VideoDuplicateFinder is distributed in the hope that it will be useful,
-//     but WITHOUT ANY WARRANTY without even the implied warranty of
-//     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-//     GNU Affero General Public License for more details.
-//     You should have received a copy of the GNU Affero General Public License
-//     along with VideoDuplicateFinder.  If not, see <http://www.gnu.org/licenses/>.
-// */
-//
-
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
-using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using FFmpeg.AutoGen;
-using Microsoft.Win32.SafeHandles;
 using VDF.Core.FFTools.FFmpegNative;
 using VDF.Core.Utils;
 
 namespace VDF.Core.FFTools {
-	internal static class FfmpegEngine {
+	internal static partial class FfmpegEngine {
+		static string _FFmpegPath = string.Empty;
 		// Re-probes when unresolved (or the binary vanished): a once-only static cache made
 		// an FFmpeg installed/downloaded while the app was running invisible until restart,
 		// so the GUI kept offering the download forever (issue #788).
 		public static string FFmpegPath {
 			get {
-				if (field.Length == 0 || !File.Exists(field))
-					field = FFToolsUtils.GetPath(FFToolsUtils.FFTool.FFmpeg) ?? string.Empty;
-				return field;
+				if (_FFmpegPath.Length == 0 || !File.Exists(_FFmpegPath))
+					_FFmpegPath = FFToolsUtils.GetPath(FFToolsUtils.FFTool.FFmpeg) ?? string.Empty;
+				return _FFmpegPath;
 			}
-		} = string.Empty;
-		const int TimeoutDuration = 15_000; //15 seconds
+		}
+		const int TimeoutDuration = 15_000;
+		const string ForceNativeGrayByteCpuEnvVar = "VDF_FORCE_NATIVE_GRAYBYTE_CPU";
+		const string DisableNativeGrayByteGpuScaleEnvVar = "VDF_DISABLE_NATIVE_GRAYBYTE_GPU_SCALE";
+		const string EnableNativeGrayByteGpuScaleEnvVar = "VDF_ENABLE_NATIVE_GRAYBYTE_GPU_SCALE";
+		const string DisableNativeGrayByteD3D11AdaptiveEnvVar = "VDF_DISABLE_NATIVE_GRAYBYTE_D3D11_ADAPTIVE";
+		const string EnableNativeGrayByteD3D11CpuProbeEnvVar = "VDF_ENABLE_NATIVE_GRAYBYTE_D3D11_CPU_PROBE";
+		const string NativeGrayByteD3D11MaxConcurrencyEnvVar = "VDF_NATIVE_GRAYBYTE_D3D11_MAX_CONCURRENCY";
+		const int NativeGrayByteD3D11AutoInitialConcurrency = 2;
+		const int NativeGrayByteD3D11AutoMaxConcurrency = 8;
+		const int NativeGrayByteD3D11AutoTuneObservationWindow = 12;
+		const long NativeGrayByteD3D11AutoQueueHighMs = 750;
+		const long NativeGrayByteD3D11AutoDecodeHighMs = 1500;
+		const int D3D11GrayByteAdaptiveMinimumObservations = 3;
+		const int MaxCapturedFfmpegErrorLines = 80;
+		const long D3D11GrayByteAdaptiveSlowPerSampleMs = 140;
+		static readonly object D3D11GrayByteAdaptiveStateLock = new();
+		static readonly Dictionary<string, D3D11GrayByteAdaptiveStats> D3D11GrayByteAdaptiveStatsByFamily = new(StringComparer.OrdinalIgnoreCase);
+		static readonly object HardwareDecodeCodecStateLock = new();
+		static readonly Dictionary<string, HardwareDecodeCodecStats> HardwareDecodeCodecStatsByModeAndCodec = new(StringComparer.OrdinalIgnoreCase);
+		static readonly object D3D11GrayByteConcurrencyLock = new();
+		static int D3D11GrayByteCurrentConcurrencyLimit = NativeGrayByteD3D11AutoInitialConcurrency;
+		static int D3D11GrayByteActiveConcurrency;
+		static int D3D11GrayByteTuningObservations;
+		static long D3D11GrayByteTuningQueueMs;
+		static long D3D11GrayByteTuningDecodeMs;
+		static int D3D11GrayByteTuningDecodeSpikeObservations;
 		public static FFHardwareAccelerationMode HardwareAccelerationMode;
 		public static string CustomFFArguments = string.Empty;
-
+		static bool _useNativeBinding;
 		public static bool UseNativeBinding {
-			get;
+			get => _useNativeBinding;
 			set {
-				field = value;
-				// Reset the per-scan native-health state whenever native binding is (re)configured,
-				// i.e. at the start of each scan.
-				_nativeConsecutiveFailures = 0;
-				_nativeFailureLogCount = 0;
-				_nativeDisabledForSession = false;
-				_vulkanNativeWarningLogged = false;
+				_useNativeBinding = value;
+				ResetNativeBindingHealth();
 			}
 		}
-
-		// Native-binding health. When the libraries load but native operations keep failing
-		// (e.g. a hardware-decode mismatch — issue #795), fall back to process mode for the
-		// rest of the scan after a few consecutive failures, with one summary message instead
-		// of a per-file stack-trace storm. A native success resets the counter so an isolated
-		// bad file doesn't disable native for the whole library.
-		static int _nativeConsecutiveFailures;
-		static bool _nativeDisabledForSession;
-		const int NativeFailureThreshold = 5;
-
-		/// <summary>True when a native FFmpeg operation should be attempted.</summary>
-		static bool ShouldUseNativeBinding =>
-			UseNativeBinding && !_nativeDisabledForSession && FFmpegNative.FFmpegHelper.CanLoadNativeLibraries;
-
-		static void RecordNativeSuccess() => _nativeConsecutiveFailures = 0;
-
-		// Per-scan cap on native-failure log output. The consecutive-failure circuit breaker
-		// above never trips on a library where working files keep resetting the counter, so a
-		// scan with many isolated bad files logged a full stack trace per failure — one report
-		// (issue #861) reached an 820 MB log. Total-count tiers instead: full detail for the
-		// first few, a compact line for a while, then only periodic running-count summaries.
-		static int _nativeFailureLogCount;
-		const int NativeFailureFullDetailLimit = 20;
-		const int NativeFailureCompactLimit = 200;
-		const int NativeFailureSummaryEvery = 100;
-
-		internal enum NativeFailureLogMode { Full, Compact, Summary, Suppressed }
-
-		internal static NativeFailureLogMode GetNativeFailureLogMode(int totalFailures) {
-			if (totalFailures <= NativeFailureFullDetailLimit)
-				return NativeFailureLogMode.Full;
-			if (totalFailures <= NativeFailureCompactLimit)
-				return NativeFailureLogMode.Compact;
-			return totalFailures % NativeFailureSummaryEvery == 0
-				? NativeFailureLogMode.Summary
-				: NativeFailureLogMode.Suppressed;
-		}
-
-		static void RecordNativeFailure(string file, Exception e) {
-			if (_nativeDisabledForSession)
-				return;
-			int n = ++_nativeConsecutiveFailures;
-			if (n >= NativeFailureThreshold) {
-				_nativeDisabledForSession = true;
-				Logger.Instance.Warn(
-					$"Native FFmpeg binding failed on {n} consecutive files; using process mode for the rest of this scan. " +
-					$"Last error on '{file}': {e.GetType().Name}: {e.Message}.{BuildNativeFailureDetail(e)} " +
-					$"If this persists, set hardware acceleration to 'none' or disable 'Use native FFmpeg binding'.");
-				return;
-			}
-			int logged = Interlocked.Increment(ref _nativeFailureLogCount);
-			switch (GetNativeFailureLogMode(logged)) {
-				case NativeFailureLogMode.Full:
-					Logger.Instance.Warn($"Failed using native FFmpeg binding on '{file}', switching to process mode. Exception: {e}{BuildNativeFailureDetail(e)}");
-					break;
-				case NativeFailureLogMode.Compact:
-					Logger.Instance.Warn($"Failed using native FFmpeg binding on '{file}', switching to process mode ({logged} native failures this scan; stack traces suppressed after the first {NativeFailureFullDetailLimit}): {e.Message}{BuildNativeFailureDetail(e)}");
-					break;
-				case NativeFailureLogMode.Summary:
-					Logger.Instance.Warn($"Native FFmpeg binding has failed on {logged} files this scan (per-file warnings suppressed after the first {NativeFailureCompactLimit}). Last: '{file}': {e.Message}");
-					break;
-			}
-		}
-
-		/// <summary>
-		/// Builds the extra diagnostic suffix for a native failure: the FFmpeg log lines captured
-		/// on this thread for the failed file (otherwise lost by the native binding) plus a
-		/// classified, plain-language hint about the likely cause. Empty when nothing useful was
-		/// captured and the cause is unknown.
-		/// </summary>
-		static string BuildNativeFailureDetail(Exception e) {
-			string diagnostics = FfmpegLogCapture.GetRecent();
-			string? hint = FfmpegErrorClassifier.Classify(
-				diagnostics.Length > 0 ? $"{diagnostics} {e.Message}" : e.Message);
-			string detail = string.Empty;
-			if (diagnostics.Length > 0)
-				detail += $" FFmpeg log: {diagnostics}.";
-			if (hint != null)
-				detail += $" Hint: {hint}";
-			return detail;
-		}
-
+		public static int ScanMaxDegreeOfParallelism = -1;
 		const int DefaultJpegQuality = 90;
+		static int NativeDisabledForSession;
+		static int VulkanNativeWarningLogged;
 
+		const double SequentialBatchMaxSpanSeconds = 2d;
 
-		// Vulkan hardware decoding through the native FFmpeg binding segfaults the whole
-		// process on at least some NVIDIA setups (#799) — a native crash we cannot catch.
-		// The CLI path runs FFmpeg out-of-process, so a crash there is isolated and merely
-		// fails the file, but the native path takes the app down with it. Guard the native
-		// binding by decoding in software when Vulkan is requested; the warning is emitted
-		// once per scan instead of once per file.
-		static bool _vulkanNativeWarningLogged;
+		sealed class NativeGrayByteTiming {
+			public long QueueMs;
+			public long OpenMs;
+			public long SeekMs;
+			public long DecodeMs;
+			public long TransferMs;
+			public int HardwareTransfers;
+			public int FullFrameTransfers;
+			public long FilterMs;
+			public long ConvertMs;
+			public long TinyConvertMs;
+			public long MapMs;
+			public long CopyMs;
+			public int TinyDownloads;
+			public int SampledFrames;
+		}
 
-		internal static AVHWDeviceType GetConfiguredHardwareDeviceType() {
-			if (HardwareAccelerationMode == FFHardwareAccelerationMode.vulkan) {
-				if (!_vulkanNativeWarningLogged) {
-					_vulkanNativeWarningLogged = true;
-					Logger.Instance.Warn(
-						"Vulkan hardware acceleration is not supported with the native FFmpeg binding " +
-						"(it crashes the process on some drivers, #799); decoding in software instead. " +
-						"Disable 'Use native FFmpeg binding' to run Vulkan via the CLI, or pick another " +
-						"hardware acceleration mode such as 'cuda'.");
-				}
-				return AVHWDeviceType.AV_HWDEVICE_TYPE_NONE;
+		sealed class D3D11GrayByteAdaptiveStats {
+			public int Observations;
+			public long TotalMs;
+			public int Samples;
+			public int SlowObservations;
+			public bool CpuProbePending;
+			public bool CpuProbeCompleted;
+			public bool Bypass;
+		}
+
+		sealed class HardwareDecodeCodecStats {
+			public bool Bypass;
+			public string Reason = string.Empty;
+		}
+
+		internal sealed class FfmpegErrorAccumulator {
+			readonly int maxLines;
+			readonly StringBuilder builder = new();
+			string lastLine = string.Empty;
+			bool lastLineCaptured;
+			int capturedLines;
+			int omittedLines;
+			int repeatCount;
+
+			public FfmpegErrorAccumulator(int maxLines = MaxCapturedFfmpegErrorLines) {
+				this.maxLines = Math.Max(1, maxLines);
 			}
-			return HardwareAccelerationMode switch {
-				FFHardwareAccelerationMode.vdpau => AVHWDeviceType.AV_HWDEVICE_TYPE_VDPAU,
-				FFHardwareAccelerationMode.dxva2 => AVHWDeviceType.AV_HWDEVICE_TYPE_DXVA2,
-				FFHardwareAccelerationMode.vaapi => AVHWDeviceType.AV_HWDEVICE_TYPE_VAAPI,
-				FFHardwareAccelerationMode.qsv => AVHWDeviceType.AV_HWDEVICE_TYPE_QSV,
-				FFHardwareAccelerationMode.cuda => AVHWDeviceType.AV_HWDEVICE_TYPE_CUDA,
-				FFHardwareAccelerationMode.videotoolbox => AVHWDeviceType.AV_HWDEVICE_TYPE_VIDEOTOOLBOX,
-				FFHardwareAccelerationMode.d3d11va => AVHWDeviceType.AV_HWDEVICE_TYPE_D3D11VA,
-				FFHardwareAccelerationMode.drm => AVHWDeviceType.AV_HWDEVICE_TYPE_DRM,
-				//FFHardwareAccelerationMode.opencl => AVHWDeviceType.AV_HWDEVICE_TYPE_OPENCL, OpenCL support is irrelevant for frame extraction
-				FFHardwareAccelerationMode.mediacodec => AVHWDeviceType.AV_HWDEVICE_TYPE_MEDIACODEC,
-				_ => AVHWDeviceType.AV_HWDEVICE_TYPE_NONE
-			};
+
+			public void AppendLine(string? line) {
+				if (string.IsNullOrEmpty(line))
+					return;
+				string normalized = line.Replace("\r\n", "\n").Replace('\r', '\n');
+				foreach (string part in normalized.Split('\n')) {
+					if (part.Length > 0)
+						AppendSingleLine(part);
+				}
+			}
+
+			void AppendSingleLine(string line) {
+				if (line == lastLine) {
+					if (lastLineCaptured)
+						repeatCount++;
+					else
+						omittedLines++;
+					return;
+				}
+
+				FlushRepeat();
+				lastLine = line;
+				if (capturedLines < maxLines) {
+					if (builder.Length > 0)
+						builder.Append(Environment.NewLine);
+					builder.Append(line);
+					capturedLines++;
+					lastLineCaptured = true;
+				}
+				else {
+					omittedLines++;
+					lastLineCaptured = false;
+				}
+			}
+
+			void FlushRepeat() {
+				if (repeatCount <= 0)
+					return;
+				builder.Append($" (repeated {repeatCount} more time{(repeatCount == 1 ? string.Empty : "s")})");
+				repeatCount = 0;
+			}
+
+			public override string ToString() {
+				FlushRepeat();
+				if (omittedLines > 0) {
+					if (builder.Length > 0)
+						builder.Append(Environment.NewLine);
+					builder.Append($"... omitted {omittedLines} additional FFmpeg stderr line(s)");
+					omittedLines = 0;
+				}
+				return builder.ToString();
+			}
 		}
 
 		/// <summary>
-		/// Copies a 32x32 GRAY8 frame produced by <see cref="VideoFrameConverter"/> into a
-		/// freshly-allocated 1024-byte buffer. swscale uses an aligned padded destination
-		/// (linesize >= width); the common case is linesize == 32 because we asked for
-		/// align=0 and 32 is already aligned, in which case a single copy is enough.
+		/// The decoder ran without an error from FFmpeg but the stream ended (or stayed
+		/// undecodable) before the requested frame: a truncated file, a damaged index, or a
+		/// container duration longer than the data. This is a property of the file, not of the
+		/// decoder, so it must not be treated as a hardware failure and retried on the CPU.
 		/// </summary>
-		/// <summary>
-		/// A turned copy of a YUV 4:2:0 frame (the JPEG thumbnail format), each plane on its
-		/// own; the caller frees it. Chroma planes are ceil(w/2) x ceil(h/2), which turns into
-		/// exactly the chroma size of the turned frame.
-		/// </summary>
+		internal sealed class FrameNotReachedException : Exception {
+			public FrameNotReachedException(string message) : base(message) {
+			}
+		}
+
+		sealed class D3D11SoftwareFrameFallbackException : Exception {
+			public D3D11SoftwareFrameFallbackException(AVPixelFormat pixelFormat)
+				: base($"D3D11 graybyte decode produced software frames ({pixelFormat}); retrying this file with native CPU decode.") {
+			}
+		}
+
+		readonly struct GrayByteRequest {
+			public GrayByteRequest(double index, TimeSpan position) {
+				Index = index;
+				Position = position;
+			}
+
+			public double Index { get; }
+			public TimeSpan Position { get; }
+		}
+
+		readonly struct GrayByteResult {
+			public GrayByteResult(double index, byte[] data, ulong pHash, bool tooDark) {
+				Index = index;
+				Data = data;
+				PHash = pHash;
+				TooDark = tooDark;
+			}
+
+			public double Index { get; }
+			public byte[] Data { get; }
+			public ulong PHash { get; }
+			public bool TooDark { get; }
+		}
+
+		sealed class GrayByteRequestCluster {
+			public GrayByteRequestCluster(GrayByteRequest firstRequest) {
+				Requests.Add(firstRequest);
+			}
+
+			public List<GrayByteRequest> Requests { get; } = new();
+			public TimeSpan Start => Requests[0].Position;
+			public TimeSpan End => Requests[^1].Position;
+			public TimeSpan Span => End - Start;
+		}
+
+		sealed class PendingD3D11GrayByteResult {
+			public PendingD3D11GrayByteResult(GrayByteRequest request, D3D11VideoProcessorGrayByteScaler.PendingDownload pendingDownload, FrameOrientation orientation) {
+				Request = request;
+				PendingDownload = pendingDownload;
+				Orientation = orientation;
+			}
+
+			public GrayByteRequest Request { get; }
+			public D3D11VideoProcessorGrayByteScaler.PendingDownload PendingDownload { get; }
+			public FrameOrientation Orientation { get; }
+		}
+
+		sealed class SemaphoreLease : IDisposable {
+			Action? release;
+
+			public SemaphoreLease(Action release) => this.release = release;
+
+			public void Dispose() {
+				Action? action = Interlocked.Exchange(ref release, null);
+				action?.Invoke();
+			}
+		}
+
+		static GrayByteResult CreateGrayByteResult(GrayByteRequest request, byte[] data) =>
+			new(request.Index, data, pHash.PerceptualHash.ComputePHashFromGray32x32(data), !GrayBytesUtils.VerifyGrayScaleValues(data));
+
+		static void CommitGrayByteResults(FileEntry videoFile, IReadOnlyList<GrayByteResult> results, ref int tooDarkCounter) {
+			foreach (GrayByteResult result in results) {
+				videoFile.grayBytes[result.Index] = result.Data;
+				videoFile.PHashes[result.Index] = result.PHash;
+				if (result.TooDark) tooDarkCounter++;
+			}
+		}
+
+		static unsafe byte[] ExtractGrayFrameFromFrame(
+			AVFrame convertedFrame,
+			int sideLength) {
+			int width = convertedFrame.width;
+			int height = convertedFrame.height;
+			if (width != sideLength || height != sideLength) throw new Exception($"Unexpected size {width}x{height}, expected {sideLength}.");
+			if (convertedFrame.data[0] == null) throw new Exception("Converted frame has no data[0] (null).");
+			if (convertedFrame.linesize[0] < width) throw new Exception($"Invalid linesize ({convertedFrame.linesize[0]}) for width {width}.");
+			int srcStride = convertedFrame.linesize[0];
+			byte[] outBuf = new byte[width * height];
+			fixed (byte* destPtr = outBuf) {
+				byte* sourcePtr = convertedFrame.data[0];
+				for (int y = 0; y < height; y++)
+					Buffer.MemoryCopy(sourcePtr + (y * srcStride), destPtr + (y * width), width, width);
+			}
+			return outBuf;
+		}
+
+		static unsafe byte[] ExtractGray32FromFrame(AVFrame convertedFrame) =>
+			ExtractGrayFrameFromFrame(convertedFrame, 32);
+
 		static unsafe AVFrame* TurnYuv420Frame(AVFrame source, FrameOrientation orientation) {
 			AVFrame* turned = ffmpeg.av_frame_alloc();
 			if (turned == null)
@@ -209,211 +295,472 @@ namespace VDF.Core.FFTools {
 			}
 		}
 
-		static unsafe byte[] ExtractGray32FromFrame(AVFrame convertedFrame) {
-			const int N = 32;
-			int width = convertedFrame.width;
-			int height = convertedFrame.height;
-			if (width != N || height != N)
-				throw new Exception($"Unexpected size {width}x{height}, expected {N}x{N}.");
-			if (convertedFrame.data[0] == null)
-				throw new Exception("Converted frame has no data[0] (null).");
-			int srcStride = convertedFrame.linesize[0];
-			if (srcStride < width)
-				throw new Exception($"Invalid linesize ({srcStride}) for width {width}.");
-
-			byte[] outBuf = new byte[width * height];
-			fixed (byte* destPtr = outBuf) {
-				byte* sourcePtr = convertedFrame.data[0];
-				if (srcStride == width) {
-					Buffer.MemoryCopy(sourcePtr, destPtr, width * height, width * height);
-				}
-				else {
-					for (int y = 0; y < height; y++)
-						Buffer.MemoryCopy(sourcePtr + (y * srcStride), destPtr + (y * width), width, width);
-				}
-			}
-			return outBuf;
-		}
-
-		/// <summary>
-		/// Copies a 224x224 RGB24 frame produced by <see cref="VideoFrameConverter"/> into a
-		/// packed <see cref="AI.FramePool"/> buffer (these 150 KB frames are large-object
-		/// allocations, and one per sampled frame churned the LOH badly — #878), dropping
-		/// swscale's per-row alignment padding. The embedding pipeline recycles the buffer
-		/// after use.
-		/// </summary>
-		static unsafe byte[] ExtractRgb224FromFrame(AVFrame convertedFrame) {
-			int width = convertedFrame.width;
-			int height = convertedFrame.height;
-			if (width != AI.OnnxEmbedder.InputSide || height != AI.OnnxEmbedder.InputSide)
-				throw new Exception($"Unexpected size {width}x{height}, expected {AI.OnnxEmbedder.InputSide}x{AI.OnnxEmbedder.InputSide}.");
-			if (convertedFrame.data[0] == null)
-				throw new Exception("Converted frame has no data[0] (null).");
-			int rowBytes = width * 3;
-			int srcStride = convertedFrame.linesize[0];
-			if (srcStride < rowBytes)
-				throw new Exception($"Invalid linesize ({srcStride}) for width {width}.");
-
-			// Size is validated to exactly InputSide² * 3 above, so the pooled buffer fits.
-			byte[] outBuf = AI.FramePool.Shared.Rent();
-			fixed (byte* destPtr = outBuf) {
-				byte* sourcePtr = convertedFrame.data[0];
-				if (srcStride == rowBytes) {
-					Buffer.MemoryCopy(sourcePtr, destPtr, outBuf.Length, outBuf.Length);
-				}
-				else {
-					for (int y = 0; y < height; y++)
-						Buffer.MemoryCopy(sourcePtr + (y * srcStride), destPtr + (y * rowBytes), rowBytes, rowBytes);
-				}
-			}
-			return outBuf;
-		}
-
-		static int CountMissingGrayBytePositions(FileEntry videoFile, List<float> positions, double maxSamplingDurationSeconds) {
-			int missing = 0;
+		static List<GrayByteRequest> GetMissingGrayByteRequests(FileEntry videoFile, List<float> positions, double maxSamplingDurationSeconds) {
+			List<GrayByteRequest> requests = new();
 			for (int i = 0; i < positions.Count; i++) {
 				double position = videoFile.GetGrayBytesIndex(positions[i], maxSamplingDurationSeconds);
-				if (!videoFile.grayBytes.ContainsKey(position))
-					missing++;
+				if (!videoFile.grayBytes.TryGetValue(position, out byte[]? bytes) || bytes == null)
+					requests.Add(new GrayByteRequest(position, TimeSpan.FromSeconds(position)));
 			}
-			return missing;
+			requests.Sort((left, right) => left.Position.CompareTo(right.Position));
+			return requests;
 		}
 
-		/// <summary>
-		/// Source pixel format for scaling a decoded frame. The frame's own format is
-		/// authoritative: the open-time codec-context value comes from container metadata,
-		/// which corrupt files contradict (and mid-stream format changes never update it) —
-		/// scaling with the stale value made swscale read out of bounds and crash the
-		/// process (issue #861). The open-time value only remains as a fallback for frames
-		/// that report no format.
-		/// </summary>
-		internal static AVPixelFormat ResolveSourcePixelFormat(int frameFormat, AVPixelFormat openTimeFormat) =>
-			frameFormat >= 0 ? (AVPixelFormat)frameFormat : openTimeFormat;
+		static bool IsValidPixelFormat(AVPixelFormat pixelFormat) =>
+			pixelFormat >= 0 && pixelFormat < AVPixelFormat.AV_PIX_FMT_NB;
 
-		/// <summary>
-		/// Opens a single <see cref="VideoStreamDecoder"/> and a single <see cref="VideoFrameConverter"/>
-		/// for the file, then walks the requested positions reusing both. This avoids the per-position
-		/// avformat_open_input + sws_getContext cost of looping <see cref="GetThumbnail"/>.
-		///
-		/// On any FFmpeg error we abort and return false; the caller falls back to the per-sample
-		/// CLI/native path so partial extraction still succeeds. Already-cached positions are skipped.
-		/// <paramref name="failureCategory"/> reports the classified cause of a failure so the
-		/// caller can decide whether that fallback is worth attempting at all (#867).
-		/// </summary>
-		static unsafe bool TryGetGrayBytesFromVideoNativeBatch(
-			FileEntry videoFile,
-			List<float> positions,
-			double maxSamplingDurationSeconds,
-			ref int tooDarkCounter,
-			Action<int>? onSampleComplete,
-			out FfmpegErrorCategory failureCategory,
-			AI.IEmbeddingFrameSink? embeddingSink = null) {
-			const int N = 32;
-			failureCategory = FfmpegErrorCategory.Unknown;
-			try {
-				FfmpegLogCapture.Reset();
-				using var vsd = new VideoStreamDecoder(videoFile.Path, GetConfiguredHardwareDeviceType());
-				VideoFrameConverter? converter = null;
-				VideoFrameConverter? aiConverter = null;
-				Size converterSourceSize = default;
-				AVPixelFormat converterSrcFmt = AVPixelFormat.AV_PIX_FMT_NONE;
+		static AVPixelFormat GetConvertiblePixelFormat(VideoStreamDecoder vsd, AVFrame frame) {
+			AVPixelFormat framePixelFormat = (AVPixelFormat)frame.format;
+			if (IsValidPixelFormat(framePixelFormat) && !VideoStreamDecoder.IsHardwareFrame(frame))
+				return framePixelFormat;
+
+			if (IsValidPixelFormat(vsd.PixelFormat))
+				return vsd.PixelFormat;
+
+			return framePixelFormat;
+		}
+
+		static unsafe byte[] ExtractGrayBytesFromFrame(VideoStreamDecoder vsd, AVFrame srcFrame, ref VideoFrameConverter? converter, ref Size converterSourceSize, ref AVPixelFormat converterSourcePixelFormat, out long convertMs, out long copyMs, int sideLength = 32) {
+			Size sourceSize = new(srcFrame.width > 0 ? srcFrame.width : vsd.FrameSize.Width, srcFrame.height > 0 ? srcFrame.height : vsd.FrameSize.Height);
+			if (sourceSize.Width <= 0 || sourceSize.Height <= 0)
+				throw new Exception($"Invalid source frame dimensions {sourceSize.Width}x{sourceSize.Height}.");
+
+			AVPixelFormat srcPixFmt = GetConvertiblePixelFormat(vsd, srcFrame);
+			if (!IsValidPixelFormat(srcPixFmt))
+				throw new Exception($"Invalid source pixel format {srcPixFmt}");
+
+			if (converter == null || sourceSize != converterSourceSize || srcPixFmt != converterSourcePixelFormat) {
+				converter?.Dispose();
+				converter = new VideoFrameConverter(sourceSize, srcPixFmt, new Size(sideLength, sideLength), AVPixelFormat.AV_PIX_FMT_GRAY8, VideoFrameConverter.ScaleQuality.Bicubic, false);
+				converterSourceSize = sourceSize;
+				converterSourcePixelFormat = srcPixFmt;
+			}
+
+			var phaseSw = Stopwatch.StartNew();
+			phaseSw.Restart();
+			AVFrame convertedFrame = converter.Convert(srcFrame);
+			convertMs = phaseSw.ElapsedMilliseconds;
+
+			phaseSw.Restart();
+			byte[] outBuf = vsd.GetOrientation(srcFrame).Apply(
+				ExtractGrayFrameFromFrame(convertedFrame, sideLength), sideLength, sideLength, 1);
+			copyMs = phaseSw.ElapsedMilliseconds;
+
+			return outBuf;
+		}
+
+		static unsafe byte[] ExtractJpegFromFrame(VideoStreamDecoder vsd, AVFrame srcFrame, int maxWidth, int jpegQuality, ref VideoFrameConverter? converter, ref Size converterSourceSize, ref Size converterDestinationSize, ref AVPixelFormat converterSourcePixelFormat, out long convertMs, out long copyMs) {
+			Size sourceSize = new(srcFrame.width > 0 ? srcFrame.width : vsd.FrameSize.Width, srcFrame.height > 0 ? srcFrame.height : vsd.FrameSize.Height);
+			if (sourceSize.Width <= 0 || sourceSize.Height <= 0)
+				throw new Exception($"Invalid source frame dimensions {sourceSize.Width}x{sourceSize.Height}.");
+
+			AVPixelFormat srcPixFmt = GetConvertiblePixelFormat(vsd, srcFrame);
+			if (!IsValidPixelFormat(srcPixFmt))
+				throw new Exception($"Invalid source pixel format {srcPixFmt}");
+
+			AVRational sampleAspectRatio = srcFrame.sample_aspect_ratio;
+			if (sampleAspectRatio.num <= 0 || sampleAspectRatio.den <= 0)
+				sampleAspectRatio = vsd.StreamSampleAspectRatio;
+			Size displaySize = GetDisplaySizeForSampleAspectRatio(
+				sourceSize, sampleAspectRatio.num, sampleAspectRatio.den);
+			FrameOrientation orientation = vsd.GetOrientation(srcFrame);
+			var (uprightWidth, uprightHeight) = orientation.Apply(displaySize.Width, displaySize.Height);
+			Size uprightSize = new(uprightWidth, uprightHeight);
+			Size destinationSize = maxWidth == 0
+				? uprightSize
+				: ScaleToMaxWidth(uprightSize, maxWidth > 0 ? maxWidth : 100);
+			if (orientation.Transpose)
+				destinationSize = new Size(destinationSize.Height, destinationSize.Width);
+			if (converter == null || sourceSize != converterSourceSize || destinationSize != converterDestinationSize || srcPixFmt != converterSourcePixelFormat) {
+				converter?.Dispose();
+				converter = new VideoFrameConverter(sourceSize, srcPixFmt, destinationSize, AVPixelFormat.AV_PIX_FMT_YUVJ420P, VideoFrameConverter.ScaleQuality.Bicubic, false);
+				converterSourceSize = sourceSize;
+				converterDestinationSize = destinationSize;
+				converterSourcePixelFormat = srcPixFmt;
+			}
+
+			var phaseSw = Stopwatch.StartNew();
+			AVFrame convertedFrame = converter.Convert(srcFrame);
+			convertMs = phaseSw.ElapsedMilliseconds;
+
+			phaseSw.Restart();
+			int quality = jpegQuality > 0 ? jpegQuality : DefaultJpegQuality;
+			byte[] jpeg;
+			if (orientation.IsIdentity) {
+				jpeg = JpegFrameEncoder.Encode(convertedFrame, quality);
+			}
+			else {
+				AVFrame* upright = TurnYuv420Frame(convertedFrame, orientation);
 				try {
-					for (int i = 0; i < positions.Count; i++) {
-						double position = videoFile.GetGrayBytesIndex(positions[i], maxSamplingDurationSeconds);
-						bool needGray = !videoFile.grayBytes.ContainsKey(position);
-						bool needEmbedding = embeddingSink?.WantsEmbedding(videoFile, position) == true;
-						if (!needGray && !needEmbedding) {
-							onSampleComplete?.Invoke(i + 1);
-							continue;
-						}
-
-						if (!vsd.TryDecodeFrame(out var srcFrame, TimeSpan.FromSeconds(position)))
-							throw new Exception($"TryDecodeFrame failed at pos={position} for '{videoFile.Path}'");
-
-						Size sourceSize = new(
-							srcFrame.width > 0 ? srcFrame.width : vsd.FrameSize.Width,
-							srcFrame.height > 0 ? srcFrame.height : vsd.FrameSize.Height);
-						AVPixelFormat srcPixFmt = ResolveSourcePixelFormat(srcFrame.format, vsd.PixelFormat);
-						if (srcPixFmt < 0 || srcPixFmt >= AVPixelFormat.AV_PIX_FMT_NB)
-							throw new Exception($"Invalid source pixel format {srcPixFmt}");
-						if (sourceSize.Width <= 0 || sourceSize.Height <= 0)
-							throw new Exception($"Invalid source frame dimensions {sourceSize.Width}x{sourceSize.Height}");
-
-						// Reuse the SwsContext across positions when the source layout is unchanged.
-						// In practice this is the common case for the same file; the rebuild branch
-						// fires when a later frame reports a different resolution or pixel format
-						// (mid-stream change, HW sw_format switch, corrupt file).
-						if (converter == null || sourceSize != converterSourceSize || srcPixFmt != converterSrcFmt) {
-							converter?.Dispose();
-							converter = new VideoFrameConverter(
-								sourceSize, srcPixFmt,
-								new Size(N, N), AVPixelFormat.AV_PIX_FMT_GRAY8,
-								VideoFrameConverter.ScaleQuality.Bicubic, bitExact: false);
-							converterSourceSize = sourceSize;
-							converterSrcFmt = srcPixFmt;
-							// The AI converter shares the source-layout cache; rebuild in lockstep.
-							aiConverter?.Dispose();
-							aiConverter = null;
-						}
-
-						// Square outputs erase the aspect ratio, so turning the small result is the
-						// same as turning the source first (#910).
-						FrameOrientation orientation = vsd.GetOrientation(srcFrame);
-						if (needGray) {
-							AVFrame convertedFrame = converter.Convert(srcFrame);
-							byte[] data = orientation.Apply(ExtractGray32FromFrame(convertedFrame), N, N, 1);
-
-							if (!GrayBytesUtils.VerifyGrayScaleValues(data))
-								tooDarkCounter++;
-							videoFile.grayBytes.Add(position, data);
-							videoFile.PHashes.Add(position, pHash.PerceptualHash.ComputePHashFromGray32x32(data));
-						}
-
-						if (needEmbedding) {
-							aiConverter ??= new VideoFrameConverter(
-								converterSourceSize, converterSrcFmt,
-								new Size(AI.OnnxEmbedder.InputSide, AI.OnnxEmbedder.InputSide), AVPixelFormat.AV_PIX_FMT_RGB24,
-								VideoFrameConverter.ScaleQuality.Bicubic, bitExact: false);
-							embeddingSink!.SubmitFrame(videoFile, position, orientation.Apply(
-								ExtractRgb224FromFrame(aiConverter.Convert(srcFrame)), AI.OnnxEmbedder.InputSide, AI.OnnxEmbedder.InputSide, 3));
-						}
-
-						onSampleComplete?.Invoke(i + 1);
-					}
+					jpeg = JpegFrameEncoder.Encode(*upright, quality);
 				}
 				finally {
+					ffmpeg.av_frame_free(&upright);
+				}
+			}
+			copyMs = phaseSw.ElapsedMilliseconds;
+			return jpeg;
+		}
+
+		static unsafe byte[] ExtractGrayBytesWithDecoder(VideoStreamDecoder vsd, string filePath, TimeSpan position, ref VideoFrameConverter? converter, ref Size converterSourceSize, ref AVPixelFormat converterSourcePixelFormat, NativeGrayByteTiming timing) {
+			if (!vsd.TryDecodeFrame(out var srcFrame, position, out DecodedFrameTiming decodeTiming))
+				throw new FrameNotReachedException($"TryDecodeFrame failed at pos={position} for '{filePath}'. size={vsd.FrameSize.Width}x{vsd.FrameSize.Height}");
+
+			timing.SeekMs += decodeTiming.SeekMs;
+			timing.DecodeMs += decodeTiming.DecodeMs;
+			timing.TransferMs += decodeTiming.TransferMs;
+			timing.HardwareTransfers += decodeTiming.HardwareTransfers;
+			timing.FullFrameTransfers += decodeTiming.HardwareTransfers;
+			byte[] data = ExtractGrayBytesFromFrame(vsd, srcFrame, ref converter, ref converterSourceSize, ref converterSourcePixelFormat, out long convertMs, out long copyMs);
+			timing.ConvertMs += convertMs;
+			timing.CopyMs += copyMs;
+			return data;
+		}
+
+		static unsafe byte[] ExtractGrayBytesWithD3D11GpuScale(VideoStreamDecoder vsd, D3D11VideoProcessorGrayByteScaler scaler, string filePath, TimeSpan position, NativeGrayByteTiming timing) {
+			if (!vsd.TryDecodeFrame(out var srcFrame, position, out DecodedFrameTiming decodeTiming, FrameTransferMode.KeepHardwareFrame))
+				throw new FrameNotReachedException($"TryDecodeFrame failed at pos={position} for '{filePath}'. size={vsd.FrameSize.Width}x{vsd.FrameSize.Height}");
+
+			timing.SeekMs += decodeTiming.SeekMs;
+			timing.DecodeMs += decodeTiming.DecodeMs;
+			byte[] data = vsd.GetOrientation(srcFrame).Apply(
+				scaler.ScaleToGray32(srcFrame, out D3D11GrayByteScaleTiming scaleTiming), 32, 32, 1);
+			timing.FilterMs += scaleTiming.FilterMs;
+			timing.TinyConvertMs += scaleTiming.TinyConvertMs;
+			timing.MapMs += scaleTiming.MapMs;
+			timing.CopyMs += scaleTiming.CopyMs;
+			timing.TinyDownloads += scaleTiming.TinyDownloads;
+			return data;
+		}
+
+		static unsafe byte[] ExtractGrayBytesWithD3D11GpuScaleOrCpu(
+			VideoStreamDecoder vsd,
+			D3D11VideoProcessorGrayByteScaler scaler,
+			AVFrame frame,
+			ref VideoFrameConverter? converter,
+			ref Size converterSourceSize,
+			ref AVPixelFormat converterSourcePixelFormat,
+			NativeGrayByteTiming timing) {
+			if (VideoStreamDecoder.IsHardwareFrame(frame)) {
+				byte[] data = vsd.GetOrientation(frame).Apply(
+					scaler.ScaleToGray32(frame, out D3D11GrayByteScaleTiming scaleTiming), 32, 32, 1);
+				timing.FilterMs += scaleTiming.FilterMs;
+				timing.TinyConvertMs += scaleTiming.TinyConvertMs;
+				timing.MapMs += scaleTiming.MapMs;
+				timing.CopyMs += scaleTiming.CopyMs;
+				timing.TinyDownloads += scaleTiming.TinyDownloads;
+				return data;
+			}
+
+			byte[] cpuData = ExtractGrayBytesFromFrame(vsd, frame, ref converter, ref converterSourceSize, ref converterSourcePixelFormat, out long convertMs, out long copyMs);
+			timing.ConvertMs += convertMs;
+			timing.CopyMs += copyMs;
+			return cpuData;
+		}
+
+		static unsafe byte[] ExtractGrayBytesWithD3D11GpuScaleOrCpu(
+			VideoStreamDecoder vsd,
+			D3D11VideoProcessorGrayByteScaler scaler,
+			string filePath,
+			TimeSpan position,
+			ref VideoFrameConverter? converter,
+			ref Size converterSourceSize,
+			ref AVPixelFormat converterSourcePixelFormat,
+			NativeGrayByteTiming timing) {
+			if (!vsd.TryDecodeFrame(out var srcFrame, position, out DecodedFrameTiming decodeTiming, FrameTransferMode.KeepHardwareFrame))
+				throw new FrameNotReachedException($"TryDecodeFrame failed at pos={position} for '{filePath}'. size={vsd.FrameSize.Width}x{vsd.FrameSize.Height}");
+
+			timing.SeekMs += decodeTiming.SeekMs;
+			timing.DecodeMs += decodeTiming.DecodeMs;
+			return ExtractGrayBytesWithD3D11GpuScaleOrCpu(vsd, scaler, srcFrame, ref converter, ref converterSourceSize, ref converterSourcePixelFormat, timing);
+		}
+
+		static bool ShouldUseSequentialBatch(List<GrayByteRequest> requests) {
+			if (requests.Count <= 1)
+				return true;
+
+			double spanSeconds = (requests[^1].Position - requests[0].Position).TotalSeconds;
+			return spanSeconds <= SequentialBatchMaxSpanSeconds;
+		}
+
+		static List<GrayByteRequestCluster> BuildGrayByteRequestClusters(List<GrayByteRequest> requests) {
+			List<GrayByteRequestCluster> clusters = new();
+
+			if (ShouldUseSequentialBatch(requests)) {
+				GrayByteRequestCluster cluster = new(requests[0]);
+				for (int i = 1; i < requests.Count; i++)
+					cluster.Requests.Add(requests[i]);
+				clusters.Add(cluster);
+				return clusters;
+			}
+
+			foreach (GrayByteRequest request in requests)
+					clusters.Add(new GrayByteRequestCluster(request));
+
+			return clusters;
+		}
+
+		static string GetEffectiveGrayByteHardwarePolicy(string configuredPolicy, bool useD3D11GpuScale, NativeGrayByteTiming timing) {
+			if (!useD3D11GpuScale)
+				return configuredPolicy;
+			if (timing.TinyDownloads == 0)
+				return "d3d11-software-frames";
+			if (timing.TinyDownloads < timing.SampledFrames)
+				return "d3d11-video-processor-gray32-mixed";
+			return configuredPolicy;
+		}
+
+		static unsafe byte[] ExtractNativeGrayBytesFromDecodedFrame(
+			VideoStreamDecoder vsd,
+			bool useD3D11GpuScale,
+			ref D3D11VideoProcessorGrayByteScaler? d3d11Scaler,
+			AVFrame frame,
+			ref VideoFrameConverter? converter,
+			ref Size converterSourceSize,
+			ref AVPixelFormat converterSourcePixelFormat,
+			NativeGrayByteTiming timing) {
+			if (useD3D11GpuScale && timing.SampledFrames == 0 && !VideoStreamDecoder.IsHardwareFrame(frame))
+				throw new D3D11SoftwareFrameFallbackException((AVPixelFormat)frame.format);
+
+			timing.SampledFrames++;
+			if (useD3D11GpuScale && VideoStreamDecoder.IsHardwareFrame(frame)) {
+				d3d11Scaler ??= new D3D11VideoProcessorGrayByteScaler();
+				return ExtractGrayBytesWithD3D11GpuScaleOrCpu(vsd, d3d11Scaler, frame, ref converter, ref converterSourceSize, ref converterSourcePixelFormat, timing);
+			}
+
+			byte[] data = ExtractGrayBytesFromFrame(vsd, frame, ref converter, ref converterSourceSize, ref converterSourcePixelFormat, out long convertMs, out long copyMs);
+			timing.ConvertMs += convertMs;
+			timing.CopyMs += copyMs;
+			return data;
+		}
+
+		static void AccumulateD3D11ScaleTiming(D3D11GrayByteScaleTiming scaleTiming, NativeGrayByteTiming timing) {
+			timing.FilterMs += scaleTiming.FilterMs;
+			timing.TinyConvertMs += scaleTiming.TinyConvertMs;
+			timing.MapMs += scaleTiming.MapMs;
+			timing.CopyMs += scaleTiming.CopyMs;
+			timing.TinyDownloads += scaleTiming.TinyDownloads;
+		}
+
+		static void FlushOldestPendingD3D11GrayBytes(D3D11VideoProcessorGrayByteScaler scaler, List<PendingD3D11GrayByteResult> pendingDownloads, List<GrayByteResult> results, NativeGrayByteTiming timing) {
+			PendingD3D11GrayByteResult pending = pendingDownloads[0];
+			pendingDownloads.RemoveAt(0);
+			byte[] data = pending.Orientation.Apply(
+				scaler.DownloadGray32(pending.PendingDownload, out D3D11GrayByteScaleTiming scaleTiming), 32, 32, 1);
+			AccumulateD3D11ScaleTiming(scaleTiming, timing);
+			results.Add(CreateGrayByteResult(pending.Request, data));
+		}
+
+		static void FlushAllPendingD3D11GrayBytes(D3D11VideoProcessorGrayByteScaler? scaler, List<PendingD3D11GrayByteResult> pendingDownloads, List<GrayByteResult> results, NativeGrayByteTiming timing) {
+			if (pendingDownloads.Count == 0)
+				return;
+			if (scaler == null)
+				throw new Exception("D3D11 graybyte download queue has pending downloads but no scaler.");
+			while (pendingDownloads.Count > 0)
+				FlushOldestPendingD3D11GrayBytes(scaler, pendingDownloads, results, timing);
+		}
+
+		static unsafe void QueueOrExtractNativeGrayBytesFromDecodedFrame(
+			VideoStreamDecoder vsd,
+			bool useD3D11GpuScale,
+			ref D3D11VideoProcessorGrayByteScaler? d3d11Scaler,
+			AVFrame frame,
+			GrayByteRequest request,
+			ref VideoFrameConverter? converter,
+			ref Size converterSourceSize,
+			ref AVPixelFormat converterSourcePixelFormat,
+			NativeGrayByteTiming timing,
+			List<PendingD3D11GrayByteResult> pendingDownloads,
+			List<GrayByteResult> results) {
+			bool isHardwareFrame = VideoStreamDecoder.IsHardwareFrame(frame);
+			if (useD3D11GpuScale && timing.SampledFrames == 0 && !isHardwareFrame)
+				throw new D3D11SoftwareFrameFallbackException((AVPixelFormat)frame.format);
+
+			timing.SampledFrames++;
+			if (useD3D11GpuScale && isHardwareFrame) {
+				d3d11Scaler ??= new D3D11VideoProcessorGrayByteScaler();
+				if (pendingDownloads.Count >= d3d11Scaler.PendingDownloadCapacity)
+					FlushOldestPendingD3D11GrayBytes(d3d11Scaler, pendingDownloads, results, timing);
+				pendingDownloads.Add(new PendingD3D11GrayByteResult(
+					request, d3d11Scaler.EnqueueScaleToGray32(frame), vsd.GetOrientation(frame)));
+				return;
+			}
+
+			byte[] data = ExtractGrayBytesFromFrame(vsd, frame, ref converter, ref converterSourceSize, ref converterSourcePixelFormat, out long convertMs, out long copyMs);
+			timing.ConvertMs += convertMs;
+			timing.CopyMs += copyMs;
+			results.Add(CreateGrayByteResult(request, data));
+		}
+
+		static unsafe bool TryGetGrayBytesFromVideoNativeBatch(FileEntry videoFile, List<float> positions, double maxSamplingDurationSeconds, bool extendedLogging, List<GrayByteResult> results, out FfmpegErrorCategory failureCategory, out AVHWDeviceType failureHardwareDeviceType, bool allowD3D11GpuScale = true, bool forceCpuDecode = false, string? forcedCpuPolicy = null) {
+			int requestedSamples = 0;
+			string hardwarePolicy = "unresolved";
+			string? familyKey = GetD3D11GrayByteAdaptiveFamilyKey(videoFile);
+			string? codecName = GetPrimaryVideoCodecName(videoFile);
+			AVHWDeviceType hardwareDeviceType = AVHWDeviceType.AV_HWDEVICE_TYPE_NONE;
+			failureCategory = FfmpegErrorCategory.Unknown;
+			failureHardwareDeviceType = AVHWDeviceType.AV_HWDEVICE_TYPE_NONE;
+			try {
+				List<GrayByteRequest> requests = GetMissingGrayByteRequests(videoFile, positions, maxSamplingDurationSeconds);
+				requestedSamples = requests.Count;
+				if (requests.Count == 0)
+					return true;
+
+				var batchSw = Stopwatch.StartNew();
+				var queueSw = Stopwatch.StartNew();
+				if (forceCpuDecode) {
+					hardwareDeviceType = AVHWDeviceType.AV_HWDEVICE_TYPE_NONE;
+					hardwarePolicy = forcedCpuPolicy ?? "d3d11-software-frames-cpu-retry";
+				}
+				else {
+					hardwareDeviceType = GetConfiguredGrayByteHardwareDeviceType(out hardwarePolicy);
+					if (hardwareDeviceType != AVHWDeviceType.AV_HWDEVICE_TYPE_NONE && ShouldBypassHardwareDecodeForCodec(
+						codecName,
+						out _,
+						familyKey)) {
+						hardwareDeviceType = AVHWDeviceType.AV_HWDEVICE_TYPE_NONE;
+						hardwarePolicy = "hardware-decode-codec-bypass";
+					}
+					else if (hardwareDeviceType == AVHWDeviceType.AV_HWDEVICE_TYPE_D3D11VA && ShouldBypassD3D11GrayByteForFamily(videoFile, out _)) {
+						hardwareDeviceType = AVHWDeviceType.AV_HWDEVICE_TYPE_NONE;
+						hardwarePolicy = "d3d11-software-frame-family-bypass";
+					}
+				}
+				using IDisposable? d3d11GrayByteConcurrencyLease = EnterD3D11GrayByteConcurrencyLimiter(hardwareDeviceType);
+			long queueMs = d3d11GrayByteConcurrencyLease == null ? 0 : queueSw.ElapsedMilliseconds;
+			var openSw = Stopwatch.StartNew();
+				FfmpegLogCapture.Reset();
+				using var vsd = new VideoStreamDecoder(videoFile.Path, hardwareDeviceType);
+				ThrowIfTiledHeifRequiresProcess(vsd, videoFile.Path);
+				NativeGrayByteTiming nativeTiming = new() { QueueMs = queueMs, OpenMs = openSw.ElapsedMilliseconds };
+				VideoFrameConverter? converter = null;
+				D3D11VideoProcessorGrayByteScaler? d3d11Scaler = null;
+				List<PendingD3D11GrayByteResult> pendingD3D11Downloads = new();
+				Size converterSourceSize = default;
+				AVPixelFormat converterSourcePixelFormat = AVPixelFormat.AV_PIX_FMT_NONE;
+				bool useD3D11GpuScale = allowD3D11GpuScale && ShouldUseD3D11GrayByteGpuScale(hardwareDeviceType, ref hardwarePolicy, out _);
+				if (!allowD3D11GpuScale && hardwareDeviceType == AVHWDeviceType.AV_HWDEVICE_TYPE_D3D11VA)
+					hardwarePolicy = "d3d11-video-processor-gray32-disabled-for-call";
+				List<GrayByteRequestCluster> clusters = BuildGrayByteRequestClusters(requests);
+				bool hasClusteredBatch = clusters.Any(cluster => cluster.Requests.Count > 1);
+				string batchMode = clusters.Count == 1 && ShouldUseSequentialBatch(requests)
+					? "sequential"
+					: hasClusteredBatch
+						? "clustered"
+						: "seek-per-sample";
+				try {
+					foreach (GrayByteRequestCluster cluster in clusters) {
+						if (cluster.Requests.Count > 1) {
+							int clusterIndex = 0;
+							var decodePositions = cluster.Requests.Select(request => request.Position).ToList();
+							bool decodedCluster = vsd.TryDecodeFrames(decodePositions, (position, frame, frameTiming) => {
+								GrayByteRequest request = cluster.Requests[clusterIndex++];
+								nativeTiming.SeekMs += frameTiming.SeekMs;
+								nativeTiming.DecodeMs += frameTiming.DecodeMs;
+								nativeTiming.TransferMs += frameTiming.TransferMs;
+								nativeTiming.HardwareTransfers += frameTiming.HardwareTransfers;
+								nativeTiming.FullFrameTransfers += frameTiming.HardwareTransfers;
+								QueueOrExtractNativeGrayBytesFromDecodedFrame(vsd, useD3D11GpuScale, ref d3d11Scaler, frame, request, ref converter, ref converterSourceSize, ref converterSourcePixelFormat, nativeTiming, pendingD3D11Downloads, results);
+							}, out _, useD3D11GpuScale ? FrameTransferMode.KeepHardwareFrame : FrameTransferMode.TransferHardwareFrame);
+							if (!decodedCluster || clusterIndex != cluster.Requests.Count)
+								throw new FrameNotReachedException($"Native clustered batch decoded {clusterIndex} of {cluster.Requests.Count} requested graybyte sample(s).");
+						}
+						else {
+							GrayByteRequest request = cluster.Requests[0];
+							byte[] data;
+							if (useD3D11GpuScale) {
+								if (!vsd.TryDecodeFrame(out var srcFrame, request.Position, out DecodedFrameTiming decodeTiming, FrameTransferMode.KeepHardwareFrame))
+									throw new FrameNotReachedException($"TryDecodeFrame failed at pos={request.Position} for '{videoFile.Path}'. size={vsd.FrameSize.Width}x{vsd.FrameSize.Height}");
+								nativeTiming.SeekMs += decodeTiming.SeekMs;
+								nativeTiming.DecodeMs += decodeTiming.DecodeMs;
+								QueueOrExtractNativeGrayBytesFromDecodedFrame(vsd, true, ref d3d11Scaler, srcFrame, request, ref converter, ref converterSourceSize, ref converterSourcePixelFormat, nativeTiming, pendingD3D11Downloads, results);
+							}
+							else {
+								data = ExtractGrayBytesWithDecoder(vsd, videoFile.Path, request.Position, ref converter, ref converterSourceSize, ref converterSourcePixelFormat, nativeTiming);
+								results.Add(CreateGrayByteResult(request, data));
+							}
+						}
+					}
+
+					FlushAllPendingD3D11GrayBytes(d3d11Scaler, pendingD3D11Downloads, results, nativeTiming);
+					if (results.Count != requests.Count)
+						throw new Exception($"Native batch decoded {results.Count} of {requests.Count} requested graybyte sample(s).");
+				}
+				finally {
+					d3d11Scaler?.Dispose();
 					converter?.Dispose();
-					aiConverter?.Dispose();
+				}
+				if (ShouldLogNativeSuccessTiming(extendedLogging))
+					LogNativeBatchTiming(videoFile.Path, GetD3D11GrayByteAdaptiveFamilyKey(videoFile) ?? string.Empty, vsd.IsHardwareDecode, GetEffectiveGrayByteHardwarePolicy(hardwarePolicy, useD3D11GpuScale, nativeTiming), batchMode, requests.Count, nativeTiming, batchSw.ElapsedMilliseconds);
+				if (hardwareDeviceType != AVHWDeviceType.AV_HWDEVICE_TYPE_NONE && vsd.IsHardwareDecode)
+					RecordHardwareDecodeSuccessForCodec(
+						codecName,
+						familyKey);
+				if (useD3D11GpuScale && vsd.IsHardwareDecode) {
+					long d3d11TotalMs = batchSw.ElapsedMilliseconds;
+					ObserveD3D11GrayByteConcurrency(nativeTiming);
+					ObserveD3D11GrayByteFamily(videoFile, nativeTiming, d3d11TotalMs);
+					if (!forceCpuDecode && ShouldProbeD3D11GrayByteFamilyWithCpu(videoFile, out string probeFamilyKey)) {
+						List<GrayByteResult> d3d11Results = new(results);
+						results.Clear();
+						var cpuProbeSw = Stopwatch.StartNew();
+						bool cpuProbeSucceeded = TryGetGrayBytesFromVideoNativeBatch(videoFile, positions, maxSamplingDurationSeconds, extendedLogging, results, out _, out _, allowD3D11GpuScale: false, forceCpuDecode: true, forcedCpuPolicy: "d3d11-adaptive-cpu-probe");
+						long cpuTotalMs = cpuProbeSw.ElapsedMilliseconds;
+						if (cpuProbeSucceeded && cpuTotalMs < d3d11TotalMs) {
+							CompleteD3D11GrayByteCpuProbe(videoFile, probeFamilyKey, d3d11TotalMs, cpuTotalMs);
+							return true;
+						}
+
+						CompleteD3D11GrayByteCpuProbe(videoFile, probeFamilyKey, d3d11TotalMs, cpuProbeSucceeded ? cpuTotalMs : long.MaxValue);
+						results.Clear();
+						results.AddRange(d3d11Results);
+					}
 				}
 				RecordNativeSuccess();
 				return true;
 			}
 			catch (Exception e) {
-				// Same diagnostics combination BuildNativeFailureDetail logs, so the category
-				// always matches the Hint the user sees for this failure.
 				string diagnostics = FfmpegLogCapture.GetRecent();
-				failureCategory = FfmpegErrorClassifier.Categorize(
-					diagnostics.Length > 0 ? $"{diagnostics} {e.Message}" : e.Message);
-				// One failure recorded per video file (not per position) so the session
-				// circuit breaker reflects per-file native health (issues #793/#795). The
-				// per-sample fallback below still re-attempts native but does not record.
+				failureCategory = CategorizeNativeFailure(e, diagnostics);
+				failureHardwareDeviceType = hardwareDeviceType;
+				if (e is TiledHeifRequiresProcessException) {
+					Logger.Instance.Info(e.Message);
+					return false;
+				}
+				if (IsNativeBindingLoadFailure(e)) {
+					RecordNativeFailure(videoFile.Path, e);
+					return false;
+				}
+				string failureText = $"{hardwarePolicy} {hardwareDeviceType} {e}";
+				bool hardwareImplicated = IsHardwareImplicatedNativeFailure(e, diagnostics, failureText);
+				// A frame the file never delivered says nothing about the GPU: report no device so
+				// the caller's corrupt-file check can skip the identical process-mode retry.
+				if (e is FrameNotReachedException && !hardwareImplicated)
+					failureHardwareDeviceType = AVHWDeviceType.AV_HWDEVICE_TYPE_NONE;
+				if (e is D3D11SoftwareFrameFallbackException && !forceCpuDecode) {
+					RecordD3D11SoftwareFrameFallbackForCodec(
+						codecName,
+						e.Message,
+						familyKey);
+					Logger.Instance.Info($"Native FFmpeg graybyte extraction detected software frames under D3D11 on '{videoFile.Path}', retrying native batch with CPU decode. Staged {results.Count} of {requestedSamples} sample(s). Reason: {NormalizeLogReason(e.Message, 240)}");
+					results.Clear();
+					return TryGetGrayBytesFromVideoNativeBatch(videoFile, positions, maxSamplingDurationSeconds, extendedLogging, results, out failureCategory, out failureHardwareDeviceType, allowD3D11GpuScale: false, forceCpuDecode: true);
+				}
+				if (!forceCpuDecode && hardwareDeviceType != AVHWDeviceType.AV_HWDEVICE_TYPE_NONE && hardwareImplicated) {
+					MarkConfiguredHardwareDecodeFailure(failureText);
+					RecordHardwareDecodeFailureForCodec(
+						codecName,
+						failureText,
+						familyKey);
+					Logger.Instance.Info($"Native FFmpeg graybyte extraction hit a hardware decode failure on '{videoFile.Path}', retrying native batch with CPU decode. hwPolicy={hardwarePolicy}. Staged {results.Count} of {requestedSamples} sample(s). Reason: {NormalizeLogReason(e.Message, 240)}{FormatFfmpegDiagnostics(diagnostics)}");
+					results.Clear();
+					return TryGetGrayBytesFromVideoNativeBatch(videoFile, positions, maxSamplingDurationSeconds, extendedLogging, results, out failureCategory, out failureHardwareDeviceType, allowD3D11GpuScale: false, forceCpuDecode: true, forcedCpuPolicy: "hardware-decode-failure-cpu-retry");
+				}
 				RecordNativeFailure(videoFile.Path, e);
+				Logger.Instance.Info($"Native FFmpeg batched graybyte extraction failed on '{videoFile.Path}', falling back to per-sample path for missing samples. hwPolicy={hardwarePolicy}. Staged {results.Count} of {requestedSamples} sample(s). Reason: {e.Message}");
 				return false;
 			}
 		}
-
-		/// <summary>
-		/// Whether a failed native batch extraction must not be retried through the FFmpeg
-		/// process. True only for a failure classified as a broken file while decoding in
-		/// software: the process fallback runs the same libavcodec over the same bitstream,
-		/// so it cannot succeed either — it only grinds through the damaged stream again,
-		/// burning up to a full timeout per attempt and stalling the scan on every corrupt
-		/// file (#867). Under hardware decode a corrupt-looking error can still be a
-		/// GPU/driver quirk, and the process fallback genuinely rescues those.
-		/// </summary>
-		internal static bool ShouldSkipProcessRetryForCorruptFile(FfmpegErrorCategory failureCategory, AVHWDeviceType hardwareDeviceType) =>
-			failureCategory == FfmpegErrorCategory.CorruptOrTruncated &&
-			hardwareDeviceType == AVHWDeviceType.AV_HWDEVICE_TYPE_NONE;
 
 		/// <summary>
 		/// Extracts one 32x32 grayscale frame per position, opening a single decoder and
@@ -423,19 +770,15 @@ namespace VDF.Core.FFTools {
 		/// could not produce (or all of them, without the native binding) fall back to the
 		/// per-frame <see cref="GetThumbnail"/> path, which itself falls back to the FFmpeg process.
 		/// </summary>
-		internal static unsafe byte[]?[] GetGrayFrames(string filePath, IReadOnlyList<double> positionsSeconds, bool extendedLogging) {
+		internal static unsafe byte[]?[] GetGrayFrames(string filePath, IReadOnlyList<double> positionsSeconds, bool extendedLogging, string? hardwareCodecName = null) {
 			const int N = 32;
 			var frames = new byte[]?[positionsSeconds.Count];
 			if (ShouldUseNativeBinding) {
+				AVHWDeviceType hardwareDeviceType = AVHWDeviceType.AV_HWDEVICE_TYPE_NONE;
 				try {
 					FfmpegLogCapture.Reset();
-					// Always decode in software here (#863): this path serves the partial-clip
-					// visual gate, which samples 1-3 tiny frames per file - a hardware decode
-					// session costs more to set up than it saves, and an access violation
-					// inside the GPU driver (nvcuda64.dll on the reporter's machine) takes the
-					// whole process down because this decode runs in-process. The per-frame
-					// fallback below skips hardware acceleration for the same reason.
-					using var vsd = new VideoStreamDecoder(filePath, AVHWDeviceType.AV_HWDEVICE_TYPE_NONE);
+					using var vsd = new VideoStreamDecoder(filePath, hardwareDeviceType);
+					ThrowIfTiledHeifRequiresProcess(vsd, filePath);
 					VideoFrameConverter? converter = null;
 					Size converterSourceSize = default;
 					AVPixelFormat converterSrcFmt = AVPixelFormat.AV_PIX_FMT_NONE;
@@ -447,7 +790,7 @@ namespace VDF.Core.FFTools {
 							Size sourceSize = new(
 								srcFrame.width > 0 ? srcFrame.width : vsd.FrameSize.Width,
 								srcFrame.height > 0 ? srcFrame.height : vsd.FrameSize.Height);
-							AVPixelFormat srcPixFmt = ResolveSourcePixelFormat(srcFrame.format, vsd.PixelFormat);
+							AVPixelFormat srcPixFmt = GetConvertiblePixelFormat(vsd, srcFrame);
 							if (srcPixFmt < 0 || srcPixFmt >= AVPixelFormat.AV_PIX_FMT_NB ||
 								sourceSize.Width <= 0 || sourceSize.Height <= 0)
 								continue;
@@ -462,18 +805,30 @@ namespace VDF.Core.FFTools {
 								converterSrcFmt = srcPixFmt;
 							}
 
-							frames[i] = vsd.GetOrientation(srcFrame).Apply(ExtractGray32FromFrame(converter.Convert(srcFrame)), N, N, 1);
+							frames[i] = vsd.GetOrientation(srcFrame).Apply(
+								ExtractGray32FromFrame(converter.Convert(srcFrame)), N, N, 1);
 						}
 					}
 					finally {
 						converter?.Dispose();
 					}
+					if (hardwareDeviceType != AVHWDeviceType.AV_HWDEVICE_TYPE_NONE && vsd.IsHardwareDecode)
+						RecordHardwareDecodeSuccessForCodec(hardwareCodecName);
 					RecordNativeSuccess();
 				}
 				catch (Exception e) {
-					// One failure recorded per video file; the per-frame fallback below still
-					// re-attempts native but does not record (issues #793/#795).
-					RecordNativeFailure(filePath, e);
+					if (e is TiledHeifRequiresProcessException)
+						Logger.Instance.Info(e.Message);
+					else if (IsNativeBindingLoadFailure(e))
+						RecordNativeFailure(filePath, e);
+					else if (hardwareDeviceType != AVHWDeviceType.AV_HWDEVICE_TYPE_NONE) {
+						string failureText = $"{hardwareDeviceType} {e}";
+						if (IsHardwareDecodeFailure(failureText)) {
+							MarkConfiguredHardwareDecodeFailure(failureText);
+							RecordHardwareDecodeFailureForCodec(hardwareCodecName, failureText);
+						}
+					}
+					Logger.Instance.Info($"Native batch frame extraction failed on '{filePath}', falling back to per-frame path. Exception: {e}{BuildNativeFailureDetail(e)}");
 				}
 			}
 
@@ -482,568 +837,605 @@ namespace VDF.Core.FFTools {
 					File = filePath,
 					Position = TimeSpan.FromSeconds(positionsSeconds[i]),
 					GrayScale = 1,
+					HardwareCodecName = hardwareCodecName,
 					SoftwareDecodeOnly = true
 				}, extendedLogging);
 			}
 			return frames;
 		}
 
-		public static unsafe byte[]? GetThumbnail(FfmpegSettings settings, bool extendedLogging) {
+		static int GetGrayScaleSideLength(int sideLength) =>
+			sideLength > 0 ? Math.Clamp(sideLength, 16, 256) : 32;
 
-			const int N = 32;
+		public static unsafe byte[]? GetThumbnail(FfmpegSettings settings, bool extendedLogging, int timeoutMilliseconds = TimeoutDuration) {
+			bool isGrayByte = settings.GrayScale == 1;
 			bool isRgbFrame = settings.Rgb224;
-			bool isGrayByte = settings.GrayScale == 1 && !isRgbFrame;
-			bool isRawOutput = isGrayByte || isRgbFrame;
-			int expectedBytes = isRgbFrame
-				? AI.OnnxEmbedder.InputSide * AI.OnnxEmbedder.InputSide * 3
-				: N * N;
+			int expectedRgbBytes = global::VDF.Core.AI.OnnxEmbedder.InputSide * global::VDF.Core.AI.OnnxEmbedder.InputSide * 3;
+			int graySideLength =
+				GetGrayScaleSideLength(settings.GrayScaleSize);
+			int expectedGrayBytes = graySideLength * graySideLength;
+			string hardwarePolicy = "unresolved";
+			bool bypassHardwareForFamily = isGrayByte && ShouldBypassGrayByteHardwareForFamily(settings.HardwareFamilyKey);
+			bool bypassHardwareForCodec = ShouldBypassHardwareDecodeForCodec(
+				settings.HardwareCodecName,
+				out _,
+				settings.HardwareFamilyKey);
+			bool enableHardwareAcceleration;
+			if (settings.SoftwareDecodeOnly) {
+				hardwarePolicy = "software-decode-only";
+				enableHardwareAcceleration = false;
+			}
+			else if (settings.ForceCpuDecode) {
+				hardwarePolicy = "hardware-decode-failure-cpu-retry";
+				enableHardwareAcceleration = false;
+			}
+			else if (bypassHardwareForCodec) {
+				hardwarePolicy = "hardware-decode-codec-bypass";
+				enableHardwareAcceleration = false;
+			}
+			else if (bypassHardwareForFamily) {
+				hardwarePolicy = "hardware-decode-failure-cpu-family-bypass";
+				enableHardwareAcceleration = false;
+			}
+			else {
+				enableHardwareAcceleration = isGrayByte
+					? ShouldUseProcessHardwareAccelerationForGrayBytes(out hardwarePolicy)
+					: true;
+			}
+			AVHWDeviceType nativeHardwareDeviceType = AVHWDeviceType.AV_HWDEVICE_TYPE_NONE;
 
 			try {
-				if (ShouldUseNativeBinding) {
-
+				if (!isRgbFrame && ShouldAttemptNativeSingleFrameExtraction(settings)) {
+					var totalSw = Stopwatch.StartNew();
+					long openMs = 0, seekMs = 0, decodeMs = 0, transferMs = 0, convertMs = 0, copyMs = 0;
+					int hardwareTransfers = 0;
+					var phaseSw = Stopwatch.StartNew();
+					nativeHardwareDeviceType = isGrayByte
+						? GetConfiguredGrayByteHardwareDeviceType(out hardwarePolicy)
+						: GetConfiguredHardwareDeviceType(enableHardwareAcceleration);
+					if (settings.ForceCpuDecode || bypassHardwareForFamily) {
+						nativeHardwareDeviceType = AVHWDeviceType.AV_HWDEVICE_TYPE_NONE;
+						hardwarePolicy = settings.ForceCpuDecode ? "hardware-decode-failure-cpu-retry" : "hardware-decode-failure-cpu-family-bypass";
+					}
+					if (settings.SoftwareDecodeOnly) {
+						nativeHardwareDeviceType = AVHWDeviceType.AV_HWDEVICE_TYPE_NONE;
+						hardwarePolicy = "software-decode-only";
+					}
+					if (!isGrayByte)
+						hardwarePolicy = settings.SoftwareDecodeOnly ? "software-decode-only" : GetHardwarePolicy(nativeHardwareDeviceType, enableHardwareAcceleration);
 					FfmpegLogCapture.Reset();
+					using var vsd = new VideoStreamDecoder(settings.File, nativeHardwareDeviceType);
+					ThrowIfTiledHeifRequiresProcess(vsd, settings.File);
+					openMs = phaseSw.ElapsedMilliseconds;
 
-					AVHWDeviceType HWDevice = settings.SoftwareDecodeOnly
-						? AVHWDeviceType.AV_HWDEVICE_TYPE_NONE
-						: GetConfiguredHardwareDeviceType();
+					Size sourceSize = vsd.FrameSize;
+					phaseSw.Restart();
+					if (!vsd.TryDecodeFrame(out var srcFrame, settings.Position, out DecodedFrameTiming frameTiming))
+						throw new FrameNotReachedException($"TryDecodeFrame failed at pos={settings.Position} for '{settings.File}'. size={sourceSize.Width}x{sourceSize.Height}");
+					seekMs = frameTiming.SeekMs;
+					decodeMs = frameTiming.DecodeMs;
+					transferMs = frameTiming.TransferMs;
+					hardwareTransfers = frameTiming.HardwareTransfers;
 
-					using var vsd = new VideoStreamDecoder(settings.File, HWDevice);
-
-					// Tiled HEIF (Apple photos): the picture only exists as an assembled tile
-					// grid; the native binding would decode one tile or an aux stream (#869).
-					if (vsd.HasStreamGroups && FileUtils.IsHeifImageFile(settings.File))
-						throw new Exception($"Tiled HEIF needs FFmpeg's grid assembly; using the process fallback for '{settings.File}'");
-
-					// Decode first so we know the real source layout. The frame's own
-					// dimensions and pixel format are authoritative — container metadata
-					// (vsd.FrameSize / vsd.PixelFormat) can lie for corrupt files, and
-					// scaling with the stale values crashes swscale (issue #861). For HW
-					// decode the sw_format is only knowable post-decode anyway (NV12 for
-					// 8-bit, P010LE for 10-bit HEVC, etc.).
-					if (!vsd.TryDecodeFrame(out var srcFrame, settings.Position))
-						throw new Exception($"TryDecodeFrame failed at pos={settings.Position} for '{settings.File}'. size={vsd.FrameSize.Width}x{vsd.FrameSize.Height}");
-
-					Size sourceSize = new(
+					// #861: frame metadata wins over the open-time codec context. A
+					// corrupt or dynamically changing stream can report different decoded
+					// dimensions; configure swscale from the frame that will actually be read.
+					sourceSize = new Size(
 						srcFrame.width > 0 ? srcFrame.width : vsd.FrameSize.Width,
 						srcFrame.height > 0 ? srcFrame.height : vsd.FrameSize.Height);
-					AVPixelFormat srcPixFmt = ResolveSourcePixelFormat(srcFrame.format, vsd.PixelFormat);
-					if (srcPixFmt < 0 || srcPixFmt >= AVPixelFormat.AV_PIX_FMT_NB)
-						throw new Exception($"Invalid source pixel format {srcPixFmt}");
+					AVPixelFormat srcPixFmt = GetConvertiblePixelFormat(vsd, srcFrame);
+					if (!IsValidPixelFormat(srcPixFmt)) throw new Exception($"Invalid source pixel format {srcPixFmt}");
+					if (sourceSize.Width <= 0 || sourceSize.Height <= 0) throw new Exception($"Invalid source frame dimensions {sourceSize.Width}x{sourceSize.Height}.");
 
-					if (sourceSize.Width <= 0 || sourceSize.Height <= 0)
-						throw new Exception($"Invalid source frame dimensions {sourceSize.Width}x{sourceSize.Height}.");
-
-					// Anamorphic streams store non-square pixels: widen the coded raster by
-					// the sample aspect ratio for display thumbnails, or DVD-style content
-					// (e.g. 720x576 16:9) is shown squished. Gray bytes are unaffected —
-					// they are force-scaled to a fixed square, which erases aspect ratio.
-					AVRational sar = vsd.StreamSampleAspectRatio;
-					if (sar.num <= 0 || sar.den <= 0)
-						sar = srcFrame.sample_aspect_ratio;
-					// Raw comparison frames (gray bytes, AI frames) are force-scaled to a fixed
-					// square that erases aspect ratio, so SAR correction only applies to thumbnails.
-					Size displaySize = isRawOutput ? sourceSize : ApplySampleAspectRatio(sourceSize, sar.num, sar.den);
-
-					// The picture the command line would show is the turned one (#910): thumbnails
-					// are sized for it and turned after scaling; square raw outputs just turn.
+					AVRational sampleAspectRatio = vsd.StreamSampleAspectRatio;
+					if (sampleAspectRatio.num <= 0 || sampleAspectRatio.den <= 0)
+						sampleAspectRatio = srcFrame.sample_aspect_ratio;
 					FrameOrientation orientation = vsd.GetOrientation(srcFrame);
-					var (uprightWidth, uprightHeight) = orientation.Apply(displaySize.Width, displaySize.Height);
-					Size uprightSize = new(uprightWidth, uprightHeight);
-
-					Size destinationSize = isRgbFrame ? new Size(AI.OnnxEmbedder.InputSide, AI.OnnxEmbedder.InputSide) :
-						isGrayByte ? new Size(N, N) :
-						settings.Fullsize == 1 ?
-							uprightSize :
-							ScaleToMaxWidth(uprightSize, settings.MaxWidth > 0 ? settings.MaxWidth : 100);
-					// Scaled in the source's orientation, turned afterwards.
-					if (!isRawOutput && orientation.Transpose)
+					Size displaySize = isGrayByte
+						? sourceSize
+						: GetDisplaySizeForSampleAspectRatio(
+							sourceSize, sampleAspectRatio.num, sampleAspectRatio.den);
+					if (!isGrayByte) {
+						var (uprightWidth, uprightHeight) = orientation.Apply(displaySize.Width, displaySize.Height);
+						displaySize = new Size(uprightWidth, uprightHeight);
+					}
+					Size destinationSize = isGrayByte
+						? new Size(graySideLength, graySideLength)
+						: settings.Fullsize == 1
+							? displaySize
+							: ScaleToMaxWidth(displaySize, settings.MaxWidth > 0 ? settings.MaxWidth : 100);
+					if (!isGrayByte && orientation.Transpose)
 						destinationSize = new Size(destinationSize.Height, destinationSize.Width);
 
-					AVPixelFormat destinationPixelFrmt = isRgbFrame ?
-						AVPixelFormat.AV_PIX_FMT_RGB24 :
-						isGrayByte ?
-							AVPixelFormat.AV_PIX_FMT_GRAY8 :
-							AVPixelFormat.AV_PIX_FMT_YUVJ420P;
+					AVPixelFormat destinationPixelFrmt = isGrayByte ? AVPixelFormat.AV_PIX_FMT_GRAY8 : AVPixelFormat.AV_PIX_FMT_YUVJ420P;
 
-					using var vfc = new VideoFrameConverter(
-										sourceSize: sourceSize,
-										sourcePixelFormat: srcPixFmt,
-										destinationSize: destinationSize,
-										destinationPixelFormat: destinationPixelFrmt,
-										quality: VideoFrameConverter.ScaleQuality.Bicubic,
-										bitExact: false);
-
+					phaseSw.Restart();
+					using var vfc = new VideoFrameConverter(sourceSize, srcPixFmt, destinationSize, destinationPixelFrmt, VideoFrameConverter.ScaleQuality.Bicubic, false);
 					AVFrame convertedFrame = vfc.Convert(srcFrame);
+					convertMs = phaseSw.ElapsedMilliseconds;
 
-					if (convertedFrame.data[0] == null)
-						throw new Exception("Converted frame has no data[0] (null).");
-
-
-					if (isRgbFrame) {
-						return orientation.Apply(ExtractRgb224FromFrame(convertedFrame), AI.OnnxEmbedder.InputSide, AI.OnnxEmbedder.InputSide, 3);
-					}
-					else if (isGrayByte) {
-						int width = convertedFrame.width; // should be 32
-						if (convertedFrame.linesize[0] < width)
-							throw new Exception($"Invalid linesize ({convertedFrame.linesize[0]}) for width {width}.");
-						int height = convertedFrame.height; // should be 32
-						int srcStride = convertedFrame.linesize[0]; // can be >= width (padding)
-						IntPtr srcPtr = (IntPtr)convertedFrame.data[0];
-
-						if (width != N || height != N)
-							throw new Exception($"Unexpected size {width}x{height}, expected {N}x{N}.");
-
-						byte[] outBuf = new byte[width * height]; // 1024
-						fixed (byte* destPtr = outBuf) {
-							byte* sourcePtr = (byte*)srcPtr;
-							for (int y = 0; y < height; y++) {
-								// Source: y*stride bytes offset; Target: y*width bytes
-								Buffer.MemoryCopy(sourcePtr + (y * srcStride), destPtr + (y * width), width, width);
-							}
-						}
-						return orientation.Apply(outBuf, N, N, 1);
+					phaseSw.Restart();
+					if (isGrayByte) {
+						byte[] outBuf =
+							orientation.Apply(
+								ExtractGrayFrameFromFrame(convertedFrame, graySideLength),
+								graySideLength,
+								graySideLength,
+								1);
+						copyMs = phaseSw.ElapsedMilliseconds;
+						if (ShouldLogNativeSuccessTiming(extendedLogging))
+							LogNativeTiming(settings.File, settings.Position, true, vsd.IsHardwareDecode, hardwarePolicy, openMs, seekMs, decodeMs, transferMs, hardwareTransfers, convertMs, copyMs, totalSw.ElapsedMilliseconds);
+						if (nativeHardwareDeviceType != AVHWDeviceType.AV_HWDEVICE_TYPE_NONE && vsd.IsHardwareDecode)
+							RecordHardwareDecodeSuccessForCodec(
+							settings.HardwareCodecName,
+							settings.HardwareFamilyKey);
+						RecordNativeSuccess();
+						return outBuf;
 					}
 					else {
 						if (convertedFrame.width <= 0 || convertedFrame.height <= 0)
 							throw new Exception($"Invalid converted frame dimensions {convertedFrame.width}x{convertedFrame.height}.");
-						int jpegQuality = settings.JpegQuality > 0 ? settings.JpegQuality : DefaultJpegQuality;
-						if (orientation.IsIdentity)
-							return JpegFrameEncoder.Encode(convertedFrame, jpegQuality);
-						AVFrame* upright = TurnYuv420Frame(convertedFrame, orientation);
-						try {
-							return JpegFrameEncoder.Encode(*upright, jpegQuality);
+						int quality = settings.JpegQuality > 0 ? settings.JpegQuality : DefaultJpegQuality;
+						byte[] jpeg;
+						if (orientation.IsIdentity) {
+							jpeg = JpegFrameEncoder.Encode(convertedFrame, quality);
 						}
-						finally {
-							ffmpeg.av_frame_free(&upright);
+						else {
+							AVFrame* upright = TurnYuv420Frame(convertedFrame, orientation);
+							try {
+								jpeg = JpegFrameEncoder.Encode(*upright, quality);
+							}
+							finally {
+								ffmpeg.av_frame_free(&upright);
+							}
 						}
+						copyMs = phaseSw.ElapsedMilliseconds;
+						if (ShouldLogNativeSuccessTiming(extendedLogging))
+							LogNativeTiming(settings.File, settings.Position, false, vsd.IsHardwareDecode, hardwarePolicy, openMs, seekMs, decodeMs, transferMs, hardwareTransfers, convertMs, copyMs, totalSw.ElapsedMilliseconds);
+						if (nativeHardwareDeviceType != AVHWDeviceType.AV_HWDEVICE_TYPE_NONE && vsd.IsHardwareDecode)
+							RecordHardwareDecodeSuccessForCodec(
+							settings.HardwareCodecName,
+							settings.HardwareFamilyKey);
+						RecordNativeSuccess();
+						return jpeg;
 					}
 				}
 			}
 			catch (Exception e) {
-				Logger.Instance.Warn($"Failed using native FFmpeg binding on '{settings.File}', try switching to process mode. Exception: {e}{BuildNativeFailureDetail(e)}");
+				string failureText = $"{hardwarePolicy} {nativeHardwareDeviceType} {e}";
+				string diagnostics = FfmpegLogCapture.GetRecent();
+				if (IsNativeBindingLoadFailure(e)) {
+					RecordNativeFailure(settings.File, e);
+				}
+				else if (IsUnreachableFrameInCorruptFile(e, diagnostics)) {
+					// The FFmpeg process would run the same decoders over the same damaged bytes.
+					Logger.Instance.Info($"Skipping process-mode retry for '{settings.File}' @ {settings.Position}: the frame is not reachable and FFmpeg reports a truncated or corrupt file. Reason: {NormalizeLogReason(e.Message, 240)} {NormalizeLogReason(StripHardwareFallbackNotices(diagnostics), 240)}");
+					return null;
+				}
+				else if (!settings.ForceCpuDecode && enableHardwareAcceleration && nativeHardwareDeviceType != AVHWDeviceType.AV_HWDEVICE_TYPE_NONE && IsHardwareImplicatedNativeFailure(e, diagnostics, failureText)) {
+					MarkConfiguredHardwareDecodeFailure(failureText);
+					RecordHardwareDecodeFailureForCodec(
+					settings.HardwareCodecName,
+					failureText,
+					settings.HardwareFamilyKey);
+					Logger.Instance.Info($"Native FFmpeg extraction hit a hardware decode failure on '{settings.File}', retrying with CPU decode. hwPolicy={hardwarePolicy}. Reason: {NormalizeLogReason(e.Message, 240)}{FormatFfmpegDiagnostics(diagnostics)}");
+					return GetThumbnail(settings with { ForceCpuDecode = true }, extendedLogging, timeoutMilliseconds);
+				}
+				Logger.Instance.Info($"Failed using native FFmpeg binding on '{settings.File}', try switching to process mode. hwPolicy={hardwarePolicy}. Reason: {e.Message}");
 			}
 
-			// Parse CustomFFArguments up front so we can detect a user-supplied -vf and merge it
-			// into our own filter chain rather than letting a second -vf silently override the
-			// scale filter (last -vf wins in ffmpeg). See: https://github.com/0x90d/videoduplicatefinder/issues/588
+			var psi = new ProcessStartInfo {
+				FileName = FFmpegPath,
+				CreateNoWindow = true,
+				RedirectStandardInput = false,
+				RedirectStandardOutput = true,
+				WorkingDirectory = Path.GetDirectoryName(FFmpegPath)!,
+				// Always capture stderr: when FFmpeg fails, its error output is the only
+				// diagnostic there is. Logged on failure regardless of the logging setting
+				// (issue #780 — 'exited with: 134' with no further detail is undebuggable).
+				RedirectStandardError = true,
+				WindowStyle = ProcessWindowStyle.Hidden
+			};
+
+			psi.ArgumentList.Add("-hide_banner");
+			psi.ArgumentList.Add("-loglevel"); psi.ArgumentList.Add("error");
+
+			psi.ArgumentList.Add("-nostdin");
+
+			if (!isGrayByte && hardwarePolicy == "unresolved")
+				hardwarePolicy = GetHardwarePolicy(GetConfiguredHardwareDeviceType(enableHardwareAcceleration), enableHardwareAcceleration);
+			bool processAttemptedHardware = enableHardwareAcceleration && !settings.SoftwareDecodeOnly && HardwareAccelerationMode != FFHardwareAccelerationMode.none;
+			if (processAttemptedHardware) {
+				psi.ArgumentList.Add("-hwaccel");
+				psi.ArgumentList.Add(HardwareAccelerationMode.ToString());
+			}
+
+			// Skip input seeking for still images: some JPEGs otherwise reach EOF before
+			// a frame enters the filter graph, producing an empty successful output (#801).
+			if (!FileUtils.IsImageFile(settings.File)) {
+				psi.ArgumentList.Add("-ss"); psi.ArgumentList.Add(settings.Position.ToString(null, CultureInfo.InvariantCulture));
+			}
+			psi.ArgumentList.Add("-i"); psi.ArgumentList.Add(FFToolsUtils.LongPathFix(settings.File));
+
 			string? userVfFilter = null;
 			var remainingCustomArgs = new List<string>();
 			if (!string.IsNullOrWhiteSpace(CustomFFArguments)) {
 				var tokens = TokenizeArgs(CustomFFArguments);
 				for (int ti = 0; ti < tokens.Count; ti++) {
-					if ((tokens[ti] == "-vf" || tokens[ti] == "-filter:v") && ti + 1 < tokens.Count)
-						userVfFilter = tokens[++ti];
-					else
-						remainingCustomArgs.Add(tokens[ti]);
+					if ((tokens[ti] == "-vf" || tokens[ti] == "-filter:v") && ti + 1 < tokens.Count) userVfFilter = tokens[++ti];
+					else remainingCustomArgs.Add(tokens[ti]);
 				}
 			}
 
-			// Filter chain (scale + gray/rgb) and output format, decided once — the HEIF
-			// grid-assembly retry below reuses the same chain in a complex filtergraph.
-			string? filterChain;
-			var outputFormatArgs = new List<string>();
 			if (isRgbFrame) {
-				// Deliberately NO user -vf here: the native decode path cannot apply
-				// CustomFFArguments, so embedding inputs must be uniformly unfiltered on
-				// every path — mixing filtered CLI frames with unfiltered native frames
-				// would silently sink AI similarity for exactly the files that fell back
-				// to the CLI (the dense AI sweep is equally unfiltered).
-				filterChain = $"scale={AI.OnnxEmbedder.InputSide}:{AI.OnnxEmbedder.InputSide}:flags=bicubic,format=rgb24";
-				outputFormatArgs.AddRange(new[] { "-f", "rawvideo", "-pix_fmt", "rgb24" });
+				int side = global::VDF.Core.AI.OnnxEmbedder.InputSide;
+				psi.ArgumentList.Add("-vf");
+				psi.ArgumentList.Add($"scale={side}:{side}:flags=bicubic,format=rgb24");
+				psi.ArgumentList.Add("-f"); psi.ArgumentList.Add("rawvideo");
+				psi.ArgumentList.Add("-pix_fmt"); psi.ArgumentList.Add("rgb24");
 			}
 			else if (isGrayByte) {
-				string vfChain = $"scale={N}:{N}:flags=bicubic,format=gray";
+				string vfChain = $"scale={graySideLength}:{graySideLength}:flags=bicubic,format=gray";
 				if (userVfFilter != null) vfChain = $"{userVfFilter},{vfChain}";
-				filterChain = vfChain;
-				outputFormatArgs.AddRange(new[] { "-f", "rawvideo", "-pix_fmt", "gray" });
+				psi.ArgumentList.Add("-vf"); psi.ArgumentList.Add(vfChain);
+				psi.ArgumentList.Add("-f"); psi.ArgumentList.Add("rawvideo");
+				psi.ArgumentList.Add("-pix_fmt"); psi.ArgumentList.Add("gray");
 			}
 			else {
-				// SAR normalization first, so anamorphic videos render at display width
-				// and the bounding box below sees display dimensions (matching the native
-				// path). sar==0 (unknown) counts as square pixels. Videos only — image
-				// demuxer pipelines are fragile (#806) and images have square pixels.
-				string? sarChain = BuildSarNormalizationFilter(settings.File);
+				string? vfChain = BuildSarNormalizationFilter(settings.File);
+
 				if (settings.Fullsize != 1) {
 					int maxW = settings.MaxWidth > 0 ? settings.MaxWidth : 100;
-					// Downscale-only fit into a maxW x maxW bounding box (matching the native
-					// path and the old resize semantics) — small sources keep their size.
-					string vfChain = $"scale=min({maxW}\\,iw):min({maxW}\\,ih):force_original_aspect_ratio=decrease";
-					if (sarChain != null) vfChain = $"{sarChain},{vfChain}";
-					if (userVfFilter != null) vfChain = $"{vfChain},{userVfFilter}";
-					filterChain = vfChain;
+					// Apply the bounding-box resize after correcting the display aspect ratio.
+					string resizeFilter = $"scale=min({maxW}\\,iw):min({maxW}\\,ih):force_original_aspect_ratio=decrease";
+					vfChain = vfChain == null ? resizeFilter : $"{vfChain},{resizeFilter}";
 				}
-				else {
-					string? vfChain = sarChain;
-					if (userVfFilter != null) vfChain = vfChain != null ? $"{vfChain},{userVfFilter}" : userVfFilter;
-					filterChain = vfChain;
+
+				if (userVfFilter != null)
+					vfChain = vfChain == null ? userVfFilter : $"{vfChain},{userVfFilter}";
+
+				if (vfChain != null) {
+					psi.ArgumentList.Add("-vf"); psi.ArgumentList.Add(vfChain);
 				}
-				outputFormatArgs.AddRange(new[] { "-f", "mjpeg" });
+				psi.ArgumentList.Add("-f"); psi.ArgumentList.Add("mjpeg");
 				// Map 1-100 quality onto MJPEG's 2-31 qscale (lower = better), same curve
 				// as JpegFrameEncoder so CLI and native output comparable quality.
 				int quality = settings.JpegQuality > 0 ? settings.JpegQuality : DefaultJpegQuality;
-				outputFormatArgs.Add("-q:v");
-				outputFormatArgs.Add(Math.Clamp(2 + (100 - quality) / 10, 2, 31).ToString(CultureInfo.InvariantCulture));
+				psi.ArgumentList.Add("-q:v"); psi.ArgumentList.Add(Math.Clamp(2 + (100 - quality) / 10, 2, 31).ToString(CultureInfo.InvariantCulture));
 			}
 
-			ProcessStartInfo BuildPsi(bool gridAssembly) {
-				var psi = new ProcessStartInfo {
-					FileName = FFmpegPath,
-					CreateNoWindow = true,
-					RedirectStandardInput = false,
-					RedirectStandardOutput = true,
-					WorkingDirectory = Path.GetDirectoryName(FFmpegPath)!,
-					// Always capture stderr: when FFmpeg fails, its error output is the only
-					// diagnostic there is. Logged on failure regardless of the logging setting
-					// (issue #780 — 'exited with: 134' with no further detail is undebuggable).
-					RedirectStandardError = true,
-					WindowStyle = ProcessWindowStyle.Hidden
-				};
+			psi.ArgumentList.Add("-frames:v"); psi.ArgumentList.Add("1");
+			if (!isRgbFrame)
+				foreach (var item in remainingCustomArgs) psi.ArgumentList.Add(item);
+			psi.ArgumentList.Add("pipe:1");
 
-				psi.ArgumentList.Add("-hide_banner");
-				psi.ArgumentList.Add("-loglevel"); psi.ArgumentList.Add("error");
+			var processSw = Stopwatch.StartNew();
+			using var process = new Process { StartInfo = psi };
+			var errOut = new FfmpegErrorAccumulator();
+			byte[]? bytes = null;
+			try {
+				process.EnableRaisingEvents = true;
+				process.Start();
+				FFToolsUtils.LowerChildPriority(process);
+				process.ErrorDataReceived += new DataReceivedEventHandler((sender, e) => {
+					errOut.AppendLine(e.Data);
+				});
+				process.BeginErrorReadLine();
+				using var ms = new MemoryStream();
+				int effectiveTimeoutMilliseconds =
+					Math.Clamp(
+						timeoutMilliseconds,
+						250,
+						TimeoutDuration);
+				Task copyTask =
+					process.StandardOutput.BaseStream.CopyToAsync(ms);
 
-				psi.ArgumentList.Add("-nostdin");
-
-				if (HardwareAccelerationMode != FFHardwareAccelerationMode.none && !settings.SoftwareDecodeOnly) {
-					psi.ArgumentList.Add("-hwaccel");
-					psi.ArgumentList.Add(HardwareAccelerationMode.ToString());
+				if (!copyTask.Wait(effectiveTimeoutMilliseconds)) {
+					throw new TimeoutException(
+						$"FFmpeg timed out after " +
+						$"{effectiveTimeoutMilliseconds}ms on file: " +
+						$"{settings.File}");
 				}
 
-				// -ss before -i (faster seek, may be less accurate; OK for frame sampling).
-				// Skip it entirely for still images: they are a single frame with no seek position,
-				// and an input -ss (even -ss 0) makes FFmpeg discard that frame on some JPEGs —
-				// EOF before any frame reaches the filter graph, so it writes 0 bytes and exits 0
-				// with no error, surfacing as "Failed to retrieve graybytes" (#801).
-				if (!FileUtils.IsImageFile(settings.File)) {
-					psi.ArgumentList.Add("-ss"); psi.ArgumentList.Add(settings.Position.ToString(null, CultureInfo.InvariantCulture));
+				int remainingTimeoutMilliseconds = Math.Max(
+					1,
+					effectiveTimeoutMilliseconds -
+						(int)Math.Min(
+							processSw.ElapsedMilliseconds,
+							effectiveTimeoutMilliseconds - 1L));
+
+				if (!process.WaitForExit(remainingTimeoutMilliseconds)) {
+					throw new TimeoutException(
+						$"FFmpeg timed out after " +
+						$"{effectiveTimeoutMilliseconds}ms on file: " +
+						$"{settings.File}");
 				}
-				psi.ArgumentList.Add("-i"); psi.ArgumentList.Add(FFToolsUtils.LongPathFix(settings.File));
 
-				if (filterChain != null) {
-					if (gridAssembly) {
-						// Tiled HEIF: read the tile-grid stream group directly ([0:g:0] = the
-						// primary grid of an Apple photo) so FFmpeg assembles the full picture,
-						// and run our chain in the same complex graph — a plain -vf on that
-						// stream is rejected ("Simple and complex filtering cannot be used
-						// together for the same stream") on FFmpeg 8.1+ (#869).
-						psi.ArgumentList.Add("-filter_complex");
-						psi.ArgumentList.Add($"[0:g:0]{filterChain}[vdf]");
-						psi.ArgumentList.Add("-map"); psi.ArgumentList.Add("[vdf]");
-					}
-					else {
-						psi.ArgumentList.Add("-vf"); psi.ArgumentList.Add(filterChain);
-					}
-				}
-				foreach (string arg in outputFormatArgs)
-					psi.ArgumentList.Add(arg);
+				process.WaitForExit(); // Flush asynchronous stderr handlers.
+				copyTask.GetAwaiter().GetResult();
 
-				psi.ArgumentList.Add("-frames:v"); psi.ArgumentList.Add("1");
+				if (process.ExitCode != 0) throw new FFInvalidExitCodeException($"FFmpeg exited with: {process.ExitCode}");
 
-				foreach (var item in remainingCustomArgs)
-					psi.ArgumentList.Add(item);
-				psi.ArgumentList.Add("pipe:1"); // stdout
-				return psi;
-			}
-
-			byte[]? RunGrab(ProcessStartInfo psi, ref string errOut) {
-				string localErr = string.Empty;
-				byte[]? bytes = null;
-				try {
-					// Bounded read + wait of both pipes (#865), see FFToolsUtils.RunCaptured.
-					var output = FFToolsUtils.RunCaptured(psi, TimeoutDuration, "FFmpeg", settings.File);
-					localErr = FFToolsUtils.FormatStderr(output.Stderr);
-					if (output.ExitCode != 0)
-						throw new FFInvalidExitCodeException($"FFmpeg exited with: {output.ExitCode}");
-
-					bytes = output.Stdout;
-					if (bytes.Length == 0)
-						bytes = null;   // Makes subsequent checks easier
-					else if (isRawOutput && bytes.Length != expectedBytes) {
-						localErr += $"{Environment.NewLine}{(isGrayByte ? "graybytes" : "AI frame")} length != {expectedBytes} (got {bytes.Length})";
-						bytes = null;
-					}
-				}
-				catch (Exception e) {
-					localErr += $"{Environment.NewLine}{e.Message}";
+				bytes = ms.ToArray();
+				if (bytes.Length == 0) bytes = null;
+				else if (isGrayByte && bytes.Length != expectedGrayBytes) {
+					errOut.AppendLine($"graybytes length != {expectedGrayBytes} (got {bytes.Length})");
 					bytes = null;
 				}
-				errOut += localErr;
-				return bytes;
+				else if (isRgbFrame && bytes.Length != expectedRgbBytes) {
+					errOut.AppendLine($"AI frame length != {expectedRgbBytes} (got {bytes.Length})");
+					bytes = null;
+				}
+				if (bytes != null && processAttemptedHardware)
+					RecordHardwareDecodeSuccessForCodec(
+							settings.HardwareCodecName,
+							settings.HardwareFamilyKey);
 			}
-
-			string errOut = string.Empty;
-			ProcessStartInfo psiUsed = BuildPsi(gridAssembly: false);
-			byte[]? bytes = RunGrab(psiUsed, ref errOut);
-			// Tiled HEIF (Apple photos) on FFmpeg 8.1+: the picture FFmpeg selects is
-			// assembled from tiles by an internal complex filtergraph, and the -vf above is
-			// rejected against it, yielding no output. Retry once with the same chain as a
-			// complex graph on the tile-grid stream group (#869). HEIF images only, so every
-			// other format keeps the single-attempt behavior; single-stream HEICs succeed on
-			// the first attempt and never get here.
-			if (bytes == null && filterChain != null && FileUtils.IsHeifImageFile(settings.File)) {
-				errOut += $"{Environment.NewLine}Retrying with HEIF tile-grid assembly ([0:g:0]):";
-				psiUsed = BuildPsi(gridAssembly: true);
-				bytes = RunGrab(psiUsed, ref errOut);
+			catch (Exception e) {
+				errOut.AppendLine(e.Message);
+				try {
+					if (!process.HasExited) process.Kill();
+				}
+				catch { }
+				bytes = null;
 			}
-			// When we still extracted the frame from a still image, drop FFmpeg's benign
-			// demuxer chatter: its image2/png_pipe demuxer probes past the single frame and
-			// misreads mid-stream PNG IDAT bytes as a second image, emitting bogus
-			// "Invalid PNG signature"/"chunk too big" decode errors even though the frame
-			// decoded fine (issues #805/#809/#815). Keep the full stderr on real failures.
-			if (bytes != null && errOut.Length > 0 && FileUtils.IsImageFile(settings.File))
-				errOut = FilterBenignImageDemuxerNoise(errOut);
+			string ffmpegError = errOut.ToString();
+			if (bytes == null && FileUtils.IsHeifImageFile(settings.File)) {
+				byte[]? gridBytes = TryGetTiledHeifGridFrame(
+					settings,
+					isGrayByte,
+					isRgbFrame,
+					graySideLength,
+					expectedGrayBytes,
+					expectedRgbBytes,
+					timeoutMilliseconds,
+					out string gridError);
+				if (!string.IsNullOrWhiteSpace(gridError))
+					ffmpegError = string.IsNullOrWhiteSpace(ffmpegError)
+						? gridError
+						: $"{ffmpegError}{Environment.NewLine}HEIF tile-grid retry:{Environment.NewLine}{gridError}";
+				if (gridBytes != null) {
+					bytes = gridBytes;
+					processAttemptedHardware = false;
+					hardwarePolicy = "heif-grid-process";
+				}
+			}
+			if (bytes == null && FileUtils.IsHeifImageFile(settings.File)) {
+				byte[]? gridBytes = TryGetTiledHeifGridFrame(
+					settings,
+					isGrayByte,
+					isRgbFrame,
+					graySideLength,
+					expectedGrayBytes,
+					expectedRgbBytes,
+					timeoutMilliseconds,
+					out string gridError);
+				if (!string.IsNullOrWhiteSpace(gridError))
+					ffmpegError = string.IsNullOrWhiteSpace(ffmpegError)
+						? gridError
+						: $"{ffmpegError}{Environment.NewLine}HEIF tile-grid retry:{Environment.NewLine}{gridError}";
+				if (gridBytes != null) {
+					bytes = gridBytes;
+					processAttemptedHardware = false;
+					hardwarePolicy = "heif-grid-process";
+				}
+			}
+			if (bytes == null && FileUtils.IsHeifImageFile(settings.File)) {
+				byte[]? gridBytes = TryGetTiledHeifGridFrame(
+					settings,
+					isGrayByte,
+					isRgbFrame,
+					graySideLength,
+					expectedGrayBytes,
+					expectedRgbBytes,
+					timeoutMilliseconds,
+					out string gridError);
+				if (!string.IsNullOrWhiteSpace(gridError))
+					ffmpegError = string.IsNullOrWhiteSpace(ffmpegError)
+						? gridError
+						: $"{ffmpegError}{Environment.NewLine}HEIF tile-grid retry:{Environment.NewLine}{gridError}";
+				if (gridBytes != null) {
+					bytes = gridBytes;
+					processAttemptedHardware = false;
+					hardwarePolicy = "heif-grid-process";
+				}
+			}
+			if (bytes == null && FileUtils.IsHeifImageFile(settings.File)) {
+				byte[]? gridBytes = TryGetTiledHeifGridFrame(
+					settings,
+					isGrayByte,
+					isRgbFrame,
+					graySideLength,
+					expectedGrayBytes,
+					expectedRgbBytes,
+					timeoutMilliseconds,
+					out string gridError);
+				if (!string.IsNullOrWhiteSpace(gridError))
+					ffmpegError = string.IsNullOrWhiteSpace(ffmpegError)
+						? gridError
+						: $"{ffmpegError}{Environment.NewLine}HEIF tile-grid retry:{Environment.NewLine}{gridError}";
+				if (gridBytes != null) {
+					bytes = gridBytes;
+					processAttemptedHardware = false;
+					hardwarePolicy = "heif-grid-process";
+				}
+			}
+			if (bytes == null && FileUtils.IsHeifImageFile(settings.File)) {
+				byte[]? gridBytes = TryGetTiledHeifGridFrame(
+					settings,
+					isGrayByte,
+					isRgbFrame,
+					graySideLength,
+					expectedGrayBytes,
+					expectedRgbBytes,
+					timeoutMilliseconds,
+					out string gridError);
+				if (!string.IsNullOrWhiteSpace(gridError))
+					ffmpegError = string.IsNullOrWhiteSpace(ffmpegError)
+						? gridError
+						: $"{ffmpegError}{Environment.NewLine}HEIF tile-grid retry:{Environment.NewLine}{gridError}";
+				if (gridBytes != null) {
+					bytes = gridBytes;
+					processAttemptedHardware = false;
+					hardwarePolicy = "heif-grid-process";
+				}
+			}
+			if (bytes == null && FileUtils.IsHeifImageFile(settings.File)) {
+				byte[]? gridBytes = TryGetTiledHeifGridFrame(
+					settings,
+					isGrayByte,
+					isRgbFrame,
+					graySideLength,
+					expectedGrayBytes,
+					expectedRgbBytes,
+					timeoutMilliseconds,
+					out string gridError);
+				if (!string.IsNullOrWhiteSpace(gridError))
+					ffmpegError = string.IsNullOrWhiteSpace(ffmpegError)
+						? gridError
+						: $"{ffmpegError}{Environment.NewLine}HEIF tile-grid retry:{Environment.NewLine}{gridError}";
+				if (gridBytes != null) {
+					bytes = gridBytes;
+					processAttemptedHardware = false;
+					hardwarePolicy = "heif-grid-process";
+				}
+			}
+			if (bytes == null && FileUtils.IsHeifImageFile(settings.File)) {
+				byte[]? gridBytes = TryGetTiledHeifGridFrame(
+					settings,
+					isGrayByte,
+					isRgbFrame,
+					graySideLength,
+					expectedGrayBytes,
+					expectedRgbBytes,
+					timeoutMilliseconds,
+					out string gridError);
+				if (!string.IsNullOrWhiteSpace(gridError))
+					ffmpegError = string.IsNullOrWhiteSpace(ffmpegError)
+						? gridError
+						: $"{ffmpegError}{Environment.NewLine}HEIF tile-grid retry:{Environment.NewLine}{gridError}";
+				if (gridBytes != null) {
+					bytes = gridBytes;
+					processAttemptedHardware = false;
+					hardwarePolicy = "heif-grid-process";
+				}
+			}
+			// When a still image was extracted successfully, discard FFmpeg's known-benign
+			// PNG demuxer chatter instead of logging a false warning (#805/#809/#815).
+			if (bytes != null && ffmpegError.Length > 0 && FileUtils.IsImageFile(settings.File))
+				ffmpegError = FilterBenignImageDemuxerNoise(ffmpegError);
+			long processTotalMs = processSw.ElapsedMilliseconds;
 			// Failures always log (including FFmpeg's stderr); success-with-warnings only
 			// when extended logging is enabled, to avoid noise from benign decoder chatter.
-			if (bytes == null || (extendedLogging && errOut.Length > 0)) {
-				string message = $"{((bytes == null) ? "ERROR: Failed to retrieve" : "WARNING: Problems while retrieving")} {(isGrayByte ? "graybytes" : isRgbFrame ? "AI frame" : "thumbnail")} from: {settings.File}";
+			if (bytes == null || (extendedLogging && ffmpegError.Length > 0)) {
+				bool processHardwareFailure = processAttemptedHardware && IsHardwareDecodeFailure(ffmpegError);
+				if (processHardwareFailure) {
+					MarkConfiguredHardwareDecodeFailure(ffmpegError);
+					RecordHardwareDecodeFailureForCodec(
+						settings.HardwareCodecName,
+						ffmpegError,
+						settings.HardwareFamilyKey);
+				}
+				if (!settings.ForceCpuDecode && processHardwareFailure && bytes == null) {
+					Logger.Instance.Info($"FFmpeg process extraction hit a hardware decode failure on '{settings.File}', retrying with CPU decode. hwPolicy={hardwarePolicy}. Reason: {NormalizeLogReason(ffmpegError, 240)}");
+					return GetThumbnail(settings with { ForceCpuDecode = true }, extendedLogging, timeoutMilliseconds);
+				}
+				string message = $"{(bytes == null ? "ERROR: Failed to retrieve" : "WARNING: Problems while retrieving")} {(isGrayByte ? "graybytes" : "thumbnail")} from: {settings.File}";
 				if (extendedLogging) {
-					var args = string.Join(" ", psiUsed.ArgumentList);
+					var args = string.Join(" ", psi.ArgumentList);
 					message += $":{Environment.NewLine}{FFmpegPath} {args}";
 				}
-				// On an outright failure, classify FFmpeg's stderr into a plain-language hint so
-				// users (and the maintainer triaging reports) can tell incompatible hardware from
-				// a damaged file from a real bug without reproducing it.
-				string? hint = bytes == null ? FfmpegErrorClassifier.Classify(errOut) : null;
-				string hintSuffix = hint != null ? $"{Environment.NewLine}Hint: {hint}" : string.Empty;
-				Logger.Instance.Warn($"{message}{errOut}{hintSuffix}");
+				Logger.Instance.Info($"{message}{(ffmpegError.Length > 0 ? Environment.NewLine + ffmpegError : string.Empty)}");
 			}
+			if (bytes != null && extendedLogging && !isGrayByte)
+				LogProcessTiming(settings.File, settings.Position, false, processAttemptedHardware, hardwarePolicy, bytes.Length, processTotalMs);
 			return bytes;
 		}
-
-		/// <summary>
-		/// CLI fallback fetching BOTH the 32x32 gray frame and the 224x224 RGB embedding
-		/// frame from one FFmpeg invocation — one seek+decode instead of two full runs
-		/// per sampled position. The filter graph splits the decoded frame into the exact
-		/// chains the two single-output calls use, so the results are byte-identical.
-		/// Gray arrives on stdout; RGB lands in a unique temp file, because two rawvideo
-		/// outputs on one pipe have no deterministic framing (the write order of ffmpeg's
-		/// muxers is not a contract across versions, and raw gray bytes cannot be told
-		/// apart from RGB header bytes after the fact).
-		/// Callers must ensure CustomFFArguments is empty: a user -vf belongs on the gray
-		/// chain but embedding inputs must stay unfiltered on every path, and remaining
-		/// custom args are ambiguous with two outputs — those scans keep the two-call path.
-		/// </summary>
-		internal static (byte[]? GrayBytes, byte[]? Rgb224) GetGrayAndRgb224Cli(string file, TimeSpan position, bool softwareDecodeOnly, bool extendedLogging) {
-			const int N = 32;
-			const int grayExpectedBytes = N * N;
-			int rgbExpectedBytes = AI.OnnxEmbedder.InputSide * AI.OnnxEmbedder.InputSide * 3;
-			string rgbTempPath = Path.Combine(Path.GetTempPath(), $"VDF.AiFrame.{Guid.NewGuid():N}.rgb");
-
-			bool isImage = FileUtils.IsImageFile(file);
-			// Tiled HEIF (Apple photos): [0:v] resolves to the first coded stream, which is a
-			// single 512x512 tile — the full picture only exists as the tile-grid stream
-			// group, read via [0:g:0] so FFmpeg assembles it (#869). Single-stream HEICs have
-			// no groups (the specifier "matches no streams"), so they fall back to the plain
-			// [0:v] attempt; every other format keeps the single [0:v] invocation.
-			string[] inputLabels = isImage && FileUtils.IsHeifImageFile(file)
-				? new[] { "0:g:0", "0:v" }
-				: new[] { "0:v" };
-
-			ProcessStartInfo BuildPsi(string inputLabel) {
-				var psi = new ProcessStartInfo {
-					FileName = FFmpegPath,
-					CreateNoWindow = true,
-					RedirectStandardInput = false,
-					RedirectStandardOutput = true,
-					RedirectStandardError = true,
-					WorkingDirectory = Path.GetDirectoryName(FFmpegPath)!,
-					WindowStyle = ProcessWindowStyle.Hidden
-				};
-				psi.ArgumentList.Add("-hide_banner");
-				psi.ArgumentList.Add("-loglevel"); psi.ArgumentList.Add("error");
-				psi.ArgumentList.Add("-nostdin");
-				if (HardwareAccelerationMode != FFHardwareAccelerationMode.none && !softwareDecodeOnly) {
-					psi.ArgumentList.Add("-hwaccel");
-					psi.ArgumentList.Add(HardwareAccelerationMode.ToString());
-				}
-				// No input -ss for still images — see the matching comment in GetThumbnail (#801).
-				if (!isImage) {
-					psi.ArgumentList.Add("-ss"); psi.ArgumentList.Add(position.ToString(null, CultureInfo.InvariantCulture));
-				}
-				psi.ArgumentList.Add("-i"); psi.ArgumentList.Add(FFToolsUtils.LongPathFix(file));
-				psi.ArgumentList.Add("-filter_complex");
-				psi.ArgumentList.Add(
-					$"[{inputLabel}]split=2[g][r];" +
-					$"[g]scale={N}:{N}:flags=bicubic,format=gray[gout];" +
-					$"[r]scale={AI.OnnxEmbedder.InputSide}:{AI.OnnxEmbedder.InputSide}:flags=bicubic,format=rgb24[rout]");
-				psi.ArgumentList.Add("-map"); psi.ArgumentList.Add("[gout]");
-				psi.ArgumentList.Add("-frames:v"); psi.ArgumentList.Add("1");
-				psi.ArgumentList.Add("-f"); psi.ArgumentList.Add("rawvideo");
-				psi.ArgumentList.Add("-pix_fmt"); psi.ArgumentList.Add("gray");
-				psi.ArgumentList.Add("pipe:1");
-				psi.ArgumentList.Add("-map"); psi.ArgumentList.Add("[rout]");
-				psi.ArgumentList.Add("-frames:v"); psi.ArgumentList.Add("1");
-				psi.ArgumentList.Add("-f"); psi.ArgumentList.Add("rawvideo");
-				psi.ArgumentList.Add("-pix_fmt"); psi.ArgumentList.Add("rgb24");
-				psi.ArgumentList.Add("-y");
-				psi.ArgumentList.Add(rgbTempPath);
-				return psi;
+		internal static bool GetGrayBytesFromVideo(FileEntry videoFile, List<float> positions, double maxSamplingDurationSeconds, bool extendedLogging, Action<int>? onSampleComplete = null) {
+			List<GrayByteRequest> requests = GetMissingGrayByteRequests(videoFile, positions, maxSamplingDurationSeconds);
+			int missingPositions = requests.Count;
+			int completedSamples = 0;
+			void ReportCompletedSample() => onSampleComplete?.Invoke(++completedSamples);
+			for (int i = 0; i < positions.Count; i++) {
+				double position = videoFile.GetGrayBytesIndex(positions[i], maxSamplingDurationSeconds);
+				if (videoFile.grayBytes.TryGetValue(position, out byte[]? bytes) && bytes != null)
+					ReportCompletedSample();
 			}
 
-			string errOut = string.Empty;
-			byte[]? gray = null;
-			byte[]? rgb = null;
-			ProcessStartInfo psiUsed = null!;
-			for (int attempt = 0; attempt < inputLabels.Length; attempt++) {
-				if (attempt > 0)
-					errOut += $"{Environment.NewLine}Retrying with input [{inputLabels[attempt]}]:";
-				psiUsed = BuildPsi(inputLabels[attempt]);
-				gray = null;
-				rgb = null;
-				try {
-					// Bounded read + wait of both pipes (#865), see FFToolsUtils.RunCaptured.
-					var output = FFToolsUtils.RunCaptured(psiUsed, TimeoutDuration, "FFmpeg", file);
-					errOut += FFToolsUtils.FormatStderr(output.Stderr);
-					if (output.ExitCode != 0)
-						throw new FFInvalidExitCodeException($"FFmpeg exited with: {output.ExitCode}");
-
-					gray = output.Stdout;
-					if (gray.Length != grayExpectedBytes) {
-						errOut += $"{Environment.NewLine}graybytes length != {grayExpectedBytes} (got {gray.Length})";
-						gray = null;
-					}
-					if (File.Exists(rgbTempPath)) {
-						rgb = File.ReadAllBytes(rgbTempPath);
-						if (rgb.Length != rgbExpectedBytes) {
-							errOut += $"{Environment.NewLine}AI frame length != {rgbExpectedBytes} (got {rgb.Length})";
-							rgb = null;
-						}
-					}
-				}
-				catch (Exception e) {
-					errOut += $"{Environment.NewLine}{e.Message}";
-					gray = null;
-					rgb = null;
-				}
-				finally {
-					try { if (File.Exists(rgbTempPath)) File.Delete(rgbTempPath); } catch { }
-				}
-				if (gray != null)
-					break;
-			}
-			// Same benign-demuxer-noise handling as GetThumbnail (#805/#809/#815).
-			if (gray != null && errOut.Length > 0 && isImage)
-				errOut = FilterBenignImageDemuxerNoise(errOut);
-			if (gray == null || rgb == null || (extendedLogging && errOut.Length > 0)) {
-				string what = gray == null ? "graybytes+AI frame" : "AI frame";
-				string message = $"{(gray == null || rgb == null ? "ERROR: Failed to retrieve" : "WARNING: Problems while retrieving")} {what} from: {file}";
-				if (extendedLogging) {
-					var args = string.Join(" ", psiUsed.ArgumentList);
-					message += $":{Environment.NewLine}{FFmpegPath} {args}";
-				}
-				string? hint = gray == null ? FfmpegErrorClassifier.Classify(errOut) : null;
-				string hintSuffix = hint != null ? $"{Environment.NewLine}Hint: {hint}" : string.Empty;
-				Logger.Instance.Warn($"{message}{errOut}{hintSuffix}");
-			}
-			return (gray, rgb);
-		}
-
-		internal static bool GetGrayBytesFromVideo(FileEntry videoFile, List<float> positions, double maxSamplingDurationSeconds, bool extendedLogging, Action<int>? onSampleComplete = null, AI.IEmbeddingFrameSink? embeddingSink = null) {
-			// Count missing up front so the TooDark check below compares against samples
-			// we actually extracted this run, not the total positions (which may already
-			// be partially cached from a prior scan).
-			int missingPositions = CountMissingGrayBytePositions(videoFile, positions, maxSamplingDurationSeconds);
-			bool missingEmbeddings = false;
-			if (embeddingSink != null) {
-				for (int i = 0; i < positions.Count && !missingEmbeddings; i++)
-					missingEmbeddings = embeddingSink.WantsEmbedding(videoFile, videoFile.GetGrayBytesIndex(positions[i], maxSamplingDurationSeconds));
-			}
-			if (missingPositions == 0 && !missingEmbeddings) {
-				for (int i = 0; i < positions.Count; i++)
-					onSampleComplete?.Invoke(i + 1);
+			string? hardwareFamilyKey = GetD3D11GrayByteAdaptiveFamilyKey(videoFile);
+			string? hardwareCodecName = GetPrimaryVideoCodecName(videoFile);
+			if (missingPositions == 0) {
+				if (ShouldLogGrayByteScanTelemetry(extendedLogging))
+					LogCachedGrayByteScan(videoFile.Path, hardwareFamilyKey, hardwareCodecName, completedSamples, positions.Count);
 				return true;
 			}
 
 			int tooDarkCounter = 0;
-
-			// Native batch path: open file + decoder + sws context once, walk all positions.
-			// The for-loop fallback below recreates them per position, so on a 4-position scan
-			// this avoids ~3x of the per-file FFmpeg setup cost.
-			if (ShouldUseNativeBinding) {
-				if (TryGetGrayBytesFromVideoNativeBatch(videoFile, positions, maxSamplingDurationSeconds, ref tooDarkCounter, onSampleComplete, out FfmpegErrorCategory nativeFailureCategory, embeddingSink)) {
-					if (missingPositions > 0 && tooDarkCounter == missingPositions) {
-						videoFile.Flags.Set(EntryFlags.TooDark);
-						Logger.Instance.Warn($"Graybytes too dark of: {videoFile.Path}");
-						return false;
-					}
-					return true;
-				}
-				if (ShouldSkipProcessRetryForCorruptFile(nativeFailureCategory, GetConfiguredHardwareDeviceType())) {
-					// The gray frames may all be present (cached, or extracted before the
-					// failure) with only AI embedding frames missing — then the file stays
-					// fully comparable and the AI pass simply abstains for it.
-					if (CountMissingGrayBytePositions(videoFile, positions, maxSamplingDurationSeconds) == 0)
-						return true;
-					videoFile.Flags.Set(EntryFlags.ThumbnailError);
-					Logger.Instance.Warn(
-						$"Skipping process-mode retry for '{videoFile.Path}': the decode failure above indicates a truncated or corrupt file, " +
-						"and the FFmpeg process would fail the same way, only slower. The file is excluded from this scan " +
-						"(and future scans, unless 'Always retry failed sampling' is enabled).");
+			string nativeGrayByteState = DescribeNativeGrayBytePathState();
+			List<GrayByteResult> stagedResults = new(missingPositions);
+			FfmpegErrorCategory nativeFailureCategory = FfmpegErrorCategory.Unknown;
+			AVHWDeviceType nativeFailureHardwareDeviceType = AVHWDeviceType.AV_HWDEVICE_TYPE_NONE;
+			if (nativeGrayByteState == "available" && TryGetGrayBytesFromVideoNativeBatch(videoFile, positions, maxSamplingDurationSeconds, extendedLogging, stagedResults, out nativeFailureCategory, out nativeFailureHardwareDeviceType)) {
+				CommitGrayByteResults(videoFile, stagedResults, ref tooDarkCounter);
+				foreach (GrayByteResult _ in stagedResults)
+					ReportCompletedSample();
+				if (tooDarkCounter == missingPositions) {
+					videoFile.Flags.Set(EntryFlags.TooDark);
+					Logger.Instance.Info($"ERROR: Graybytes too dark of: {videoFile.Path}");
 					return false;
 				}
+				return true;
 			}
-
-			// Re-count: the batch path may have populated some positions before throwing.
-			missingPositions = CountMissingGrayBytePositions(videoFile, positions, maxSamplingDurationSeconds);
+			if (nativeGrayByteState == "available" &&
+				ShouldSkipProcessRetryForCorruptFile(
+					nativeFailureCategory,
+					nativeFailureHardwareDeviceType)) {
+				videoFile.Flags.Set(EntryFlags.ThumbnailError);
+				Logger.Instance.Info(
+					$"Skipping process-mode retry for '{videoFile.Path}': the native decode failure (with no GPU error) indicates a truncated or corrupt file, and the FFmpeg process would run the same decoder over the same damaged bitstream.");
+				return false;
+			}
+			if (ShouldLogGrayByteScanTelemetry(extendedLogging) && nativeGrayByteState != "available")
+				LogNativeGrayByteBatchSkipped(videoFile.Path, hardwareFamilyKey, nativeGrayByteState, missingPositions);
 
 			tooDarkCounter = 0;
-			for (int i = 0; i < positions.Count; i++) {
-				double position = videoFile.GetGrayBytesIndex(positions[i], maxSamplingDurationSeconds);
-				bool needGray = !videoFile.grayBytes.ContainsKey(position);
-				bool needRgb = embeddingSink?.WantsEmbedding(videoFile, position) == true;
+			int stagedNativeSamples = stagedResults.Count;
+			HashSet<double> stagedIndexes = stagedResults.Select(result => result.Index).ToHashSet();
+			int reportedStagedResults = 0;
+			var processBatchSw = Stopwatch.StartNew();
+			foreach (GrayByteRequest request in requests) {
+				if (stagedIndexes.Contains(request.Index)) continue;
 
-				// Both frames wanted: one seek+decode via the split filter instead of two
-				// full FFmpeg runs. Not with CustomFFArguments — see GetGrayAndRgb224Cli.
-				if (needGray && needRgb && string.IsNullOrWhiteSpace(CustomFFArguments)) {
-					(byte[]? data, byte[]? rgb) = GetGrayAndRgb224Cli(videoFile.Path, TimeSpan.FromSeconds(position), softwareDecodeOnly: false, extendedLogging);
-					if (data == null) {
-						videoFile.Flags.Set(EntryFlags.ThumbnailError);
-						return false;
-					}
-					if (!GrayBytesUtils.VerifyGrayScaleValues(data))
-						tooDarkCounter++;
-					videoFile.grayBytes.Add(position, data);
-					videoFile.PHashes.Add(position, pHash.PerceptualHash.ComputePHashFromGray32x32(data));
-					// RGB failure is not fatal — the entry simply stays without this
-					// embedding and the AI pass abstains for it.
-					if (rgb != null)
-						embeddingSink!.SubmitFrame(videoFile, position, rgb);
-					onSampleComplete?.Invoke(i + 1);
-					continue;
-				}
+				var data = GetThumbnail(new FfmpegSettings {
+					File = videoFile.Path,
+					Position = request.Position,
+					GrayScale = 1,
+					HardwareFamilyKey = hardwareFamilyKey,
+					HardwareCodecName = hardwareCodecName,
+				}, extendedLogging);
 
-				if (needGray) {
-					var data = GetThumbnail(new FfmpegSettings {
-						File = videoFile.Path,
-						Position = TimeSpan.FromSeconds(position),
-						GrayScale = 1,
-					}, extendedLogging);
-					if (data == null) {
-						videoFile.Flags.Set(EntryFlags.ThumbnailError);
-						return false;
-					}
-					if (!GrayBytesUtils.VerifyGrayScaleValues(data))
-						tooDarkCounter++;
-					videoFile.grayBytes.Add(position, data);
-					videoFile.PHashes.Add(position, pHash.PerceptualHash.ComputePHashFromGray32x32(data));
+				if (data == null) {
+					videoFile.Flags.Set(EntryFlags.ThumbnailError);
+					return false;
 				}
-
-				// AI frame for the same position: its failure is not fatal — the entry
-				// simply stays without this embedding and the AI pass abstains for it.
-				if (needRgb) {
-					byte[]? rgb = GetThumbnail(new FfmpegSettings {
-						File = videoFile.Path,
-						Position = TimeSpan.FromSeconds(position),
-						Rgb224 = true,
-					}, extendedLogging);
-					if (rgb != null)
-						embeddingSink!.SubmitFrame(videoFile, position, rgb);
-				}
-				onSampleComplete?.Invoke(i + 1);
+				stagedResults.Add(CreateGrayByteResult(request, data));
+				stagedIndexes.Add(request.Index);
+				reportedStagedResults++;
+				ReportCompletedSample();
 			}
-			if (missingPositions > 0 && tooDarkCounter == missingPositions) {
+			if (ShouldLogGrayByteScanTelemetry(extendedLogging))
+				LogProcessGrayByteBatchTiming(videoFile.Path, hardwareFamilyKey, hardwareCodecName, nativeGrayByteState == "available" ? "fallback" : nativeGrayByteState, DescribeProcessGrayByteHardwarePolicy(hardwareFamilyKey, hardwareCodecName), reportedStagedResults, missingPositions, stagedNativeSamples, processBatchSw.ElapsedMilliseconds);
+			if (stagedResults.Count != missingPositions) {
+				videoFile.Flags.Set(EntryFlags.ThumbnailError);
+				return false;
+			}
+
+			CommitGrayByteResults(videoFile, stagedResults, ref tooDarkCounter);
+			for (int i = reportedStagedResults; i < stagedResults.Count; i++)
+				ReportCompletedSample();
+			if (tooDarkCounter == missingPositions) {
 				videoFile.Flags.Set(EntryFlags.TooDark);
-				Logger.Instance.Warn($"Graybytes too dark of: {videoFile.Path}");
+				Logger.Instance.Info($"ERROR: Graybytes too dark of: {videoFile.Path}");
 				return false;
 			}
 			return true;
@@ -1090,142 +1482,17 @@ namespace VDF.Core.FFTools {
 			var current = new System.Text.StringBuilder();
 			bool inQuotes = false;
 			foreach (char c in args) {
-				if (c == '"') {
-					inQuotes = !inQuotes;
-				}
+				if (c == '"') inQuotes = !inQuotes;
 				else if (c == ' ' && !inQuotes) {
 					if (current.Length > 0) {
 						tokens.Add(current.ToString());
 						current.Clear();
 					}
 				}
-				else {
-					current.Append(c);
-				}
+				else current.Append(c);
 			}
-			if (current.Length > 0)
-				tokens.Add(current.ToString());
+			if (current.Length > 0) tokens.Add(current.ToString());
 			return tokens;
-		}
-
-		/// <summary>
-		/// Dense AI sampling for the visual partial-duplicate pass: decodes ONLY keyframes
-		/// (<c>-skip_frame nokey</c>) and emits one 224x224 RGB24 frame per
-		/// <paramref name="intervalSeconds"/> across the whole file in a single FFmpeg pass.
-		/// Deliberately always the CLI, even when the native binding is enabled: a
-		/// sequential keyframe sweep maps naturally onto one process run, and this pass is
-		/// throughput-bound, not seek-bound — the same trade-off ChromaprintEngine makes
-		/// for audio (which also means partial detection already requires the ffmpeg
-		/// executable). Frames STREAM to <paramref name="onFrame"/> as they arrive - the
-		/// old whole-file buffering held up to 60 MB per file (twice) and was the largest
-		/// memory hotspot in the app (#878). Each callback receives an exact-size
-		/// <see cref="AI.FramePool"/> buffer whose ownership transfers to the callback;
-		/// frame k represents ≈ k·interval seconds. Returns the number of frames
-		/// delivered, or -1 on failure (already logged) - the caller must then discard
-		/// whatever the callbacks produced, matching the old all-or-nothing contract.
-		/// </summary>
-		internal static int StreamDenseAiFrames(string filePath, double intervalSeconds, int maxFrames, bool extendedLogging, Action<byte[]> onFrame, CancellationToken cancelToken = default) {
-			const int frameBytes = AI.OnnxEmbedder.InputSide * AI.OnnxEmbedder.InputSide * 3;
-			var psi = new ProcessStartInfo {
-				FileName = FFmpegPath,
-				CreateNoWindow = true,
-				RedirectStandardInput = false,
-				RedirectStandardOutput = true,
-				RedirectStandardError = true,
-				WorkingDirectory = Path.GetDirectoryName(FFmpegPath)!,
-				WindowStyle = ProcessWindowStyle.Hidden
-			};
-			psi.ArgumentList.Add("-hide_banner");
-			psi.ArgumentList.Add("-loglevel"); psi.ArgumentList.Add("error");
-			psi.ArgumentList.Add("-nostdin");
-			psi.ArgumentList.Add("-skip_frame"); psi.ArgumentList.Add("nokey");
-			psi.ArgumentList.Add("-an"); psi.ArgumentList.Add("-sn"); psi.ArgumentList.Add("-dn");
-			psi.ArgumentList.Add("-i"); psi.ArgumentList.Add(FFToolsUtils.LongPathFix(filePath));
-			psi.ArgumentList.Add("-vf");
-			// round=up: with the keyframe-only stream, fps' default nearest-rounding emits
-			// ZERO frames for videos whose only keyframe sits at t=0 (short clips) — the
-			// single frame lands between output ticks and is dropped at EOF.
-			psi.ArgumentList.Add(FormattableString.Invariant(
-				$"fps=1/{intervalSeconds:0.###}:round=up,scale={AI.OnnxEmbedder.InputSide}:{AI.OnnxEmbedder.InputSide}:flags=bicubic,format=rgb24"));
-			psi.ArgumentList.Add("-frames:v"); psi.ArgumentList.Add(maxFrames.ToString(CultureInfo.InvariantCulture));
-			psi.ArgumentList.Add("-f"); psi.ArgumentList.Add("rawvideo");
-			psi.ArgumentList.Add("-pix_fmt"); psi.ArgumentList.Add("rgb24");
-			psi.ArgumentList.Add("pipe:1");
-			FFToolsUtils.DieWithVdf(psi);
-
-			using var process = new Process { StartInfo = psi };
-			string errOut = string.Empty;
-			Task<int>? pendingRead = null;
-			int frameCount = 0;
-			try {
-				process.Start();
-				FFToolsUtils.LowerChildPriority(process);
-				process.ErrorDataReceived += (_, e) => {
-					if (e.Data?.Length > 0)
-						errOut += Environment.NewLine + e.Data;
-				};
-				process.BeginErrorReadLine();
-				Stream stdout = process.StandardOutput.BaseStream;
-				// Per-read inactivity budget. Reads are async so this bounded wait stays
-				// authoritative: a synchronous read only returns once ffmpeg writes, which
-				// never happens when the process stalls mid-decode (dead network share,
-				// wedged demuxer) — timeout and Stop were unreachable in exactly those
-				// cases (#865). A keyframe sweep of a multi-hour file takes minutes in
-				// TOTAL, but a healthy ffmpeg keeps bytes flowing; only a wedged one is
-				// silent this long. The clock deliberately does not run while the caller
-				// is busy inside onFrame (embedding) and nobody is reading.
-				int readTimeoutMs = (int)TimeSpan.FromMinutes(15).TotalMilliseconds;
-				while (frameCount < maxFrames) {
-					byte[] frame = AI.FramePool.Shared.Rent();
-					int filled = 0;
-					try {
-						while (filled < frameBytes) {
-							pendingRead = stdout.ReadAsync(frame, filled, frameBytes - filled, cancelToken);
-							if (!pendingRead.Wait(readTimeoutMs, cancelToken))
-								throw new TimeoutException($"FFmpeg timed out on file: {filePath}");
-							int bytesRead = pendingRead.Result;
-							pendingRead = null;
-							if (bytesRead == 0)
-								break; // EOF — a partial trailing frame is discarded
-							filled += bytesRead;
-						}
-					}
-					catch {
-						AI.FramePool.Shared.Return(frame);
-						throw;
-					}
-					if (filled < frameBytes) {
-						AI.FramePool.Shared.Return(frame);
-						break;
-					}
-					frameCount++;
-					onFrame(frame); // ownership transfers to the callback
-				}
-				// Also the exit after maxFrames, where ffmpeg may still be decoding: killed if it
-				// does not finish on its own, not left running.
-				if (process.SafeHandle.WaitForExitOrKillOnTimeout(TimeSpan.FromSeconds(30)).Canceled)
-					throw new TimeoutException($"FFmpeg did not exit after closing its output: {filePath}");
-				process.WaitForExit(); // flush async stderr handlers
-
-				if (process.ExitCode != 0)
-					throw new FFInvalidExitCodeException($"FFmpeg exited with: {process.ExitCode}");
-				if (frameCount == 0)
-					throw new Exception("FFmpeg produced no frames");
-				if (extendedLogging && errOut.Length > 0)
-					Logger.Instance.Warn($"WARNING: Problems while dense-sampling AI frames from: {filePath}{errOut}");
-				return frameCount;
-			}
-			catch (OperationCanceledException) {
-				FFToolsUtils.KillAndDrain(process, pendingRead);
-				throw;
-			}
-			catch (Exception e) {
-				FFToolsUtils.KillAndDrain(process, pendingRead);
-				string? hint = FfmpegErrorClassifier.Classify(errOut);
-				Logger.Instance.Warn($"ERROR: Failed dense-sampling AI frames from: {filePath}{errOut}{Environment.NewLine}{e.Message}" +
-					(hint != null ? $"{Environment.NewLine}Hint: {hint}" : string.Empty));
-				return -1;
-			}
 		}
 
 		/// <summary>
@@ -1233,7 +1500,109 @@ namespace VDF.Core.FFTools {
 		/// position (ignored for images). FFmpeg does the scaling and encoding directly.
 		/// Returns null if extraction fails.
 		/// </summary>
-		public static byte[]? ExtractThumbnailJpeg(string filePath, TimeSpan position, int maxWidth = 0, bool extendedLogging = false, int jpegQuality = 0) {
+		public static List<byte[]?> ExtractThumbnailJpegs(string filePath, IReadOnlyList<TimeSpan> positions, int maxWidth = 0, bool extendedLogging = false, int jpegQuality = 0, string? hardwareCodecName = null) {
+			var frames = new byte[]?[positions.Count];
+			if (positions.Count == 0)
+				return frames.ToList();
+
+			bool forceCpuForRemaining = false;
+			if (ShouldUseNativeBinding)
+				TryExtractThumbnailJpegsNative(filePath, positions, maxWidth, extendedLogging, jpegQuality, hardwareCodecName, frames, ref forceCpuForRemaining);
+
+			for (int i = 0; i < positions.Count; i++) {
+				frames[i] ??= GetThumbnail(new FfmpegSettings {
+					File = filePath,
+					Position = positions[i],
+					GrayScale = 0,
+					Fullsize = (byte)(maxWidth == 0 ? 1 : 0),
+					MaxWidth = maxWidth,
+					JpegQuality = jpegQuality,
+					HardwareCodecName = hardwareCodecName,
+					ForceCpuDecode = forceCpuForRemaining,
+				}, extendedLogging);
+			}
+
+			return frames.ToList();
+		}
+
+		static unsafe bool TryExtractThumbnailJpegsNative(
+			string filePath,
+			IReadOnlyList<TimeSpan> positions,
+			int maxWidth,
+			bool extendedLogging,
+			int jpegQuality,
+			string? hardwareCodecName,
+			byte[]?[] frames,
+			ref bool forceCpuForRemaining,
+			bool forceCpuDecode = false) {
+			string hardwarePolicy = forceCpuDecode ? "hardware-decode-failure-cpu-retry" : "unresolved";
+			AVHWDeviceType hardwareDeviceType = AVHWDeviceType.AV_HWDEVICE_TYPE_NONE;
+			try {
+				bool bypassHardwareForCodec = ShouldBypassHardwareDecodeForCodec(hardwareCodecName, out _);
+				bool enableHardwareAcceleration = !forceCpuDecode && !bypassHardwareForCodec;
+				hardwareDeviceType = GetConfiguredHardwareDeviceType(enableHardwareAcceleration);
+				hardwarePolicy = forceCpuDecode
+					? "hardware-decode-failure-cpu-retry"
+					: bypassHardwareForCodec
+						? "hardware-decode-codec-bypass"
+						: GetHardwarePolicy(hardwareDeviceType, enableHardwareAcceleration);
+
+				var openSw = Stopwatch.StartNew();
+				FfmpegLogCapture.Reset();
+				using var vsd = new VideoStreamDecoder(filePath, hardwareDeviceType);
+				long openMs = openSw.ElapsedMilliseconds;
+				VideoFrameConverter? converter = null;
+				Size converterSourceSize = default;
+				Size converterDestinationSize = default;
+				AVPixelFormat converterSourcePixelFormat = AVPixelFormat.AV_PIX_FMT_NONE;
+				bool anySuccess = false;
+				try {
+					for (int i = 0; i < positions.Count; i++) {
+						var totalSw = Stopwatch.StartNew();
+						long openForSampleMs = i == 0 ? openMs : 0;
+						if (!vsd.TryDecodeFrame(out var srcFrame, positions[i], out DecodedFrameTiming frameTiming)) {
+							if (!forceCpuDecode && hardwareDeviceType != AVHWDeviceType.AV_HWDEVICE_TYPE_NONE)
+								throw new FrameNotReachedException($"TryDecodeFrame failed at pos={positions[i]} for '{filePath}'. size={vsd.FrameSize.Width}x{vsd.FrameSize.Height}");
+							continue;
+						}
+
+						byte[] jpeg = ExtractJpegFromFrame(vsd, srcFrame, maxWidth, jpegQuality, ref converter, ref converterSourceSize, ref converterDestinationSize, ref converterSourcePixelFormat, out long convertMs, out long copyMs);
+						frames[i] = jpeg;
+						anySuccess = true;
+						if (ShouldLogNativeSuccessTiming(extendedLogging))
+							LogNativeTiming(filePath, positions[i], false, vsd.IsHardwareDecode, hardwarePolicy, openForSampleMs, frameTiming.SeekMs, frameTiming.DecodeMs, frameTiming.TransferMs, frameTiming.HardwareTransfers, convertMs, copyMs, totalSw.ElapsedMilliseconds + openForSampleMs);
+					}
+				}
+				finally {
+					converter?.Dispose();
+				}
+
+				if (hardwareDeviceType != AVHWDeviceType.AV_HWDEVICE_TYPE_NONE && vsd.IsHardwareDecode)
+					RecordHardwareDecodeSuccessForCodec(hardwareCodecName);
+				if (anySuccess)
+					RecordNativeSuccess();
+				return anySuccess;
+			}
+			catch (Exception e) {
+				string failureText = $"{hardwarePolicy} {hardwareDeviceType} {e}";
+				if (IsNativeBindingLoadFailure(e)) {
+					RecordNativeFailure(filePath, e);
+					return false;
+				}
+				if (!forceCpuDecode && hardwareDeviceType != AVHWDeviceType.AV_HWDEVICE_TYPE_NONE && IsHardwareImplicatedNativeFailure(e, FfmpegLogCapture.GetRecent(), failureText)) {
+					forceCpuForRemaining = true;
+					MarkConfiguredHardwareDecodeFailure(failureText);
+					RecordHardwareDecodeFailureForCodec(hardwareCodecName, failureText);
+					Logger.Instance.Info($"Native FFmpeg batched thumbnail extraction hit a hardware decode failure on '{filePath}', retrying batch with CPU decode. hwPolicy={hardwarePolicy}. Reason: {NormalizeLogReason(e.Message, 240)}{FormatFfmpegDiagnostics(FfmpegLogCapture.GetRecent())}");
+					return TryExtractThumbnailJpegsNative(filePath, positions, maxWidth, extendedLogging, jpegQuality, hardwareCodecName, frames, ref forceCpuForRemaining, forceCpuDecode: true);
+				}
+
+				Logger.Instance.Info($"Native FFmpeg batched thumbnail extraction failed on '{filePath}', falling back to per-position path. hwPolicy={hardwarePolicy}. Reason: {NormalizeLogReason(e.Message, 240)}");
+				return false;
+			}
+		}
+
+		public static byte[]? ExtractThumbnailJpeg(string filePath, TimeSpan position, int maxWidth = 0, bool extendedLogging = false, int jpegQuality = 0, string? hardwareCodecName = null) {
 			return GetThumbnail(new FfmpegSettings {
 				File = filePath,
 				Position = position,
@@ -1241,36 +1610,37 @@ namespace VDF.Core.FFTools {
 				Fullsize = (byte)(maxWidth == 0 ? 1 : 0),
 				MaxWidth = maxWidth,
 				JpegQuality = jpegQuality,
+				HardwareCodecName = hardwareCodecName,
 			}, extendedLogging);
 		}
 
 		/// <summary>
-		/// Widens a coded frame size to its display size using the stream's sample
-		/// (pixel) aspect ratio. Unknown (0), degenerate or implausible SARs leave the
-		/// size unchanged — bad container metadata must not distort the thumbnail.
+		/// Converts coded video dimensions and sample aspect ratio into the square-pixel
+		/// dimensions a media player displays. Coded dimensions remain untouched elsewhere.
 		/// </summary>
-		internal static Size ApplySampleAspectRatio(Size codedSize, int sarNum, int sarDen) {
-			if (sarNum <= 0 || sarDen <= 0 || sarNum == sarDen)
-				return codedSize;
-			long displayWidth = (long)Math.Round(codedSize.Width * (double)sarNum / sarDen);
-			if (displayWidth <= 0 || displayWidth > 65536)
-				return codedSize;
-			return new Size((int)displayWidth, codedSize.Height);
+		internal static Size GetDisplaySizeForSampleAspectRatio(
+			Size source,
+			int sarNumerator,
+			int sarDenominator) {
+			if (source.Width <= 0 || source.Height <= 0)
+				return source;
+			if (sarNumerator <= 0 || sarDenominator <= 0 || sarNumerator == sarDenominator)
+				return source;
+
+			double exactWidth = source.Width * (double)sarNumerator / sarDenominator;
+			if (!double.IsFinite(exactWidth) || exactWidth <= 0 || exactWidth > 65536)
+				return source;
+
+			return new Size(Math.Max(1, (int)Math.Floor(exactWidth)), source.Height);
 		}
 
-		/// <summary>
-		/// The CLI <c>-vf</c> fragment that widens anamorphic video to its display width
-		/// (<c>setsar=1</c>), or null for images (square pixels; the image2 demuxer pipeline
-		/// is fragile — #806). Mirrors <see cref="ApplySampleAspectRatio"/>: an unknown SAR
-		/// (0) is treated as square, and an implausible SAR that would push the display width
-		/// past 65536 falls back to the coded width — bad container metadata must not ask
-		/// ffmpeg for a multi-hundred-megapixel frame (which just OOMs / fails the thumbnail).
-		/// </summary>
+		// Upstream compatibility name used by the SAR regression tests.
+		internal static Size ApplySampleAspectRatio(Size codedSize, int sarNum, int sarDen) =>
+			GetDisplaySizeForSampleAspectRatio(codedSize, sarNum, sarDen);
+
 		internal static string? BuildSarNormalizationFilter(string file) {
 			if (FileUtils.IsImageFile(file))
 				return null;
-			// SAR multiplier, unknown (0) treated as 1. Commas inside the expression are
-			// escaped so the filtergraph parser doesn't read them as filter separators.
 			const string sarMul = "if(eq(sar\\,0)\\,1\\,sar)";
 			return $"scale=if(gt(iw*{sarMul}\\,65536)\\,iw\\,trunc(iw*{sarMul})):ih,setsar=1";
 		}
@@ -1300,19 +1670,16 @@ namespace VDF.Core.FFTools {
 				return false;
 			try {
 				// Stills never benefit from HW decoders (and some HW paths reject them).
+				FfmpegLogCapture.Reset();
 				using var vsd = new VideoStreamDecoder(path);
-				// Tiled HEIF (Apple photos): the real picture only exists as an assembled
-				// tile grid, which the native binding cannot produce — decoding the "best"
-				// stream would silently hash a single tile or an aux depth/gain map (#869).
-				if (vsd.HasStreamGroups && FileUtils.IsHeifImageFile(path))
-					throw new Exception($"Tiled HEIF needs FFmpeg's grid assembly; using the process fallback for '{path}'");
+				ThrowIfTiledHeifRequiresProcess(vsd, path);
 				if (!vsd.TryDecodeFrame(out var srcFrame, TimeSpan.Zero))
 					throw new Exception($"TryDecodeFrame failed for image '{path}'");
 
 				Size sourceSize = new(
 					srcFrame.width > 0 ? srcFrame.width : vsd.FrameSize.Width,
 					srcFrame.height > 0 ? srcFrame.height : vsd.FrameSize.Height);
-				AVPixelFormat srcPixFmt = ResolveSourcePixelFormat(srcFrame.format, vsd.PixelFormat);
+				AVPixelFormat srcPixFmt = vsd.IsHardwareDecode ? (AVPixelFormat)srcFrame.format : vsd.PixelFormat;
 				if (srcPixFmt < 0 || srcPixFmt >= AVPixelFormat.AV_PIX_FMT_NB)
 					throw new Exception($"Invalid source pixel format {srcPixFmt}");
 				if (sourceSize.Width <= 0 || sourceSize.Height <= 0)
@@ -1323,16 +1690,18 @@ namespace VDF.Core.FFTools {
 					new Size(N, N), AVPixelFormat.AV_PIX_FMT_GRAY8,
 					VideoFrameConverter.ScaleQuality.Bicubic, bitExact: false);
 				AVFrame convertedFrame = converter.Convert(srcFrame);
-				// A phone photo stored sideways with an orientation tag hashes upright, as on
-				// the command line (#910). The dimensions stay the stored ones, as ffprobe reports.
-				grayBytes = vsd.GetOrientation(srcFrame).Apply(ExtractGray32FromFrame(convertedFrame), N, N, 1);
+				grayBytes = vsd.GetOrientation(srcFrame).Apply(
+					ExtractGray32FromFrame(convertedFrame), N, N, 1);
 				width = sourceSize.Width;
 				height = sourceSize.Height;
+				RecordNativeSuccess();
 				return true;
 			}
 			catch (Exception e) {
+				if (IsNativeBindingLoadFailure(e))
+					RecordNativeFailure(path, e);
 				if (extendedLogging)
-					Logger.Instance.Warn($"Native image decode failed on '{path}', falling back to process mode. Exception: {e}");
+					Logger.Instance.Info($"Native image decode failed on '{path}', falling back to process mode. Exception: {e}{BuildNativeFailureDetail(e)}");
 				return false;
 			}
 		}
@@ -1369,14 +1738,19 @@ namespace VDF.Core.FFTools {
 							destSize, AVPixelFormat.AV_PIX_FMT_YUVJ420P,
 							VideoFrameConverter.ScaleQuality.Bicubic, bitExact: false);
 						AVFrame converted = converter.Convert(*srcFrame);
-						return JpegFrameEncoder.Encode(converted, quality);
+						byte[] jpeg = JpegFrameEncoder.Encode(converted, quality);
+						RecordNativeSuccess();
+						return jpeg;
 					}
 					finally {
 						ffmpeg.av_frame_free(&srcFrame);
 					}
 				}
 				catch (Exception e) {
-					Logger.Instance.Warn($"Native BGRA->JPEG encode failed, falling back to process mode. Exception: {e}");
+					if (IsNativeBindingLoadFailure(e))
+						RecordNativeFailure("BGRA thumbnail strip", e);
+					else
+						Logger.Instance.Info($"Native BGRA->JPEG encode failed, falling back to process mode. Exception: {e}{BuildNativeFailureDetail(e)}");
 				}
 			}
 
@@ -1384,6 +1758,8 @@ namespace VDF.Core.FFTools {
 			var psi = new ProcessStartInfo {
 				FileName = FFmpegPath,
 				CreateNoWindow = true,
+				RedirectStandardInput = true,
+				RedirectStandardOutput = true,
 				WorkingDirectory = Path.GetDirectoryName(FFmpegPath)!,
 				WindowStyle = ProcessWindowStyle.Hidden
 			};
@@ -1400,55 +1776,48 @@ namespace VDF.Core.FFTools {
 			psi.ArgumentList.Add("-frames:v"); psi.ArgumentList.Add("1");
 			psi.ArgumentList.Add("pipe:1");
 
-			// A composed strip is tens of MB at full frame size, many times a pipe's buffer, and
-			// writing it into stdin before any wait began blocked forever on a child that stopped
-			// reading. The pixels go through a pipe the child gets as its stdin handle (.NET 11),
-			// written on the side while RunCaptured holds the deadline.
-			SafeFileHandle.CreateAnonymousPipe(out SafeFileHandle stdinRead, out SafeFileHandle stdinWrite);
-			psi.StandardInputHandle = stdinRead;
-			int length = width * height * 4;
-			Task writer = Task.Run(() => {
-				using var input = new FileStream(stdinWrite, FileAccess.Write, bufferSize: 0);
-				input.Write(bgra, 0, length);
-			});
+			using var process = new Process { StartInfo = psi };
 			try {
-				var output = FFToolsUtils.RunCaptured(psi, TimeoutDuration, "FFmpeg", "a JPEG from raw pixels");
-				if (output.ExitCode != 0)
-					throw new FFInvalidExitCodeException($"FFmpeg exited with: {output.ExitCode}");
-				return output.Stdout.Length > 0 ? output.Stdout : null;
+				process.Start();
+				FFToolsUtils.LowerChildPriority(process);
+				using var ms = new MemoryStream();
+				// Write input and read output concurrently to avoid pipe-buffer deadlocks.
+				var readTask = process.StandardOutput.BaseStream.CopyToAsync(ms);
+				process.StandardInput.BaseStream.Write(bgra, 0, width * height * 4);
+				process.StandardInput.BaseStream.Flush();
+				process.StandardInput.Close();
+				readTask.Wait(TimeoutDuration);
+				if (!process.WaitForExit(TimeoutDuration))
+					throw new TimeoutException("FFmpeg timed out encoding JPEG from raw pixels.");
+				if (process.ExitCode != 0)
+					throw new FFInvalidExitCodeException($"FFmpeg exited with: {process.ExitCode}");
+				byte[] jpeg = ms.ToArray();
+				return jpeg.Length > 0 ? jpeg : null;
 			}
 			catch (Exception e) {
-				Logger.Instance.Warn($"BGRA->JPEG encode via FFmpeg process failed: {e.Message}");
+				Logger.Instance.Info($"BGRA->JPEG encode via FFmpeg process failed: {e.Message}");
+				try { if (!process.HasExited) process.Kill(); } catch { }
 				return null;
-			}
-			finally {
-				// The child is gone (done, or killed at the timeout). With VDF's read end closed
-				// too, a write still in flight fails with a broken pipe instead of waiting for a
-				// reader that never comes; its fault is observed, not left to the finalizer.
-				stdinRead.Dispose();
-				try { writer.Wait(2000); } catch { }
-				if (!writer.IsCompleted)
-					FFToolsUtils.ObserveAbandonedRead(writer);
 			}
 		}
 	}
 
 	internal struct FfmpegSettings {
 		public byte GrayScale;
+		public int GrayScaleSize;
 		public byte Fullsize;
 		public string File;
 		public TimeSpan Position;
+		public string? HardwareFamilyKey;
+		public string? HardwareCodecName;
+		public bool ForceCpuDecode;
 		/// <summary>Target max width for non-fullsize thumbnails; 0 = default (100). Downscale only.</summary>
 		public int MaxWidth;
 		/// <summary>JPEG quality 1-100; 0 = default (90).</summary>
 		public int JpegQuality;
 		/// <summary>Skip hardware acceleration (used for still images).</summary>
 		public bool SoftwareDecodeOnly;
-		/// <summary>
-		/// Produce a raw 224×224 RGB24 frame (the AI embedding input) instead of gray
-		/// bytes or a JPEG thumbnail. Like gray bytes it is force-scaled to a fixed
-		/// square, so aspect ratio is erased identically on both sides of a comparison.
-		/// </summary>
+		/// <summary>Produce a raw 224x224 RGB24 AI embedding frame.</summary>
 		public bool Rgb224;
 	}
 }
