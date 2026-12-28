@@ -14,10 +14,13 @@
 // */
 //
 
+using System.Collections.Concurrent;
 using System.Collections.Frozen;
+using System.Globalization;
 using System.IO.Enumeration;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
 
 namespace VDF.Core.Utils {
 	internal static class FileUtils {
@@ -76,22 +79,12 @@ namespace VDF.Core.Utils {
 		// mark whole libraries +S, and an unconditional System skip hid every one of them (#876).
 		// Hidden alone has been scanned since 2021 (a1c4806).
 		const FileAttributes HiddenSystemFolder = FileAttributes.Hidden | FileAttributes.System;
-		internal static List<FileInfo> GetFilesRecursive(string initial, bool ignoreReadonly, bool ignoreReparsePoints, bool recursive, bool includeImages, List<string> excludeFolders, CancellationToken cancellationToken) {
-			EnumerationOptions enumerationOptions = new() {
-				IgnoreInaccessible = true,
-				// No attribute skip for files: a video marked +S or +H is still a video.
-				AttributesToSkip = FileAttributes.None
-			};
-
-			if (ignoreReadonly)
-				enumerationOptions.AttributesToSkip |= FileAttributes.ReadOnly;
-			if (ignoreReparsePoints)
-				enumerationOptions.AttributesToSkip |= FileAttributes.ReparsePoint;
-
-			// Subfolders are filtered explicitly (below) instead of via AttributesToSkip, so
-			// skipped folders can be counted and logged; an attribute-skipped folder silently
-			// hides its entire subtree otherwise (#876).
-			EnumerationOptions directoryEnumerationOptions = new() {
+		internal static List<FileInfo> GetFilesRecursive(string initial, bool ignoreReadonly, bool ignoreReparsePoints, bool recursive, bool includeImages, List<string> excludeFolders, CancellationToken cancellationToken, int maxParallelFolders = 1) {
+			// Nothing is skipped by attribute here: a video marked +S or +H is still a video, and
+			// subfolders are filtered explicitly (below) so skipped folders can be counted and
+			// logged; an attribute-skipped folder silently hides its entire subtree otherwise (#876).
+			// The files' ReadOnly/ReparsePoint options are applied in the listing's predicate.
+			EnumerationOptions listingOptions = new() {
 				IgnoreInaccessible = true,
 				AttributesToSkip = FileAttributes.None
 			};
@@ -101,75 +94,153 @@ namespace VDF.Core.Utils {
 			var extensionLookup = (includeImages ? AllExtensionSet : VideoExtensionSet)
 				.GetAlternateLookup<ReadOnlySpan<char>>();
 
-			List<FileInfo> files = new();
-			Queue<DirectoryInfo> subFolders = new();
-			subFolders.Enqueue(new(initial));
 			int skippedHiddenSystem = 0, skippedReadonly = 0, skippedReparse = 0;
 
-			while (subFolders.Count > 0) {
-				if (cancellationToken.IsCancellationRequested)
-					break;
-				DirectoryInfo currentFolder = subFolders.Dequeue();
+			bool IsExcluded(DirectoryInfo d) => excludeFolders.Any(x => {
+				if (x.IndexOfAny(['*', '?']) < 0)
+					return d.FullName.Equals(x, StringComparison.OrdinalIgnoreCase);
+				bool hasSeparator = x.Contains(Path.DirectorySeparatorChar) || x.Contains(Path.AltDirectorySeparatorChar);
+				return hasSeparator
+					? System.IO.Enumeration.FileSystemName.MatchesSimpleExpression(x, d.FullName)
+					: System.IO.Enumeration.FileSystemName.MatchesSimpleExpression(x, d.Name);
+			});
+
+			// One listing per folder yields files and subfolders together: on a network share every
+			// opendir is a round trip, so reading each folder twice doubled the walk time.
+			void ProcessFolder(DirectoryInfo currentFolder, List<FileInfo> found, Action<DirectoryInfo> enqueue) {
+				List<DirectoryInfo> discovered = new();
+				bool listingFailed = false;
 				// File listing and subfolder discovery fail independently: a single
-				// unreadable entry aborting the file enumeration (e.g. filesystem
+				// unreadable entry aborting the enumeration (e.g. filesystem
 				// corruption on an external drive) must not cost the whole subtree —
 				// that turned "Include subfolders" into a no-op with only the root
 				// folder's files partially found and no per-subfolder hint (#876).
 				try {
-					files.AddRange(new FileSystemEnumerable<FileInfo>(currentFolder.FullName,
-						(ref FileSystemEntry entry) => (FileInfo)entry.ToFileSystemInfo(),
-						enumerationOptions) {
-						ShouldIncludePredicate = (ref FileSystemEntry entry) =>
-							!entry.IsDirectory && extensionLookup.Contains(Path.GetExtension(entry.FileName))
-					});
+					foreach (FileSystemInfo entry in new FileSystemEnumerable<FileSystemInfo>(currentFolder.FullName,
+						(ref FileSystemEntry e) => e.ToFileSystemInfo(),
+						listingOptions) {
+						ShouldIncludePredicate = (ref FileSystemEntry e) => {
+							if (e.IsDirectory)
+								return recursive;
+							if (!extensionLookup.Contains(Path.GetExtension(e.FileName)))
+								return false;
+							FileAttributes fileAttributes = e.Attributes;
+							return !((ignoreReadonly && (fileAttributes & FileAttributes.ReadOnly) != 0) ||
+								(ignoreReparsePoints && (fileAttributes & FileAttributes.ReparsePoint) != 0));
+						}
+					}) {
+						if (cancellationToken.IsCancellationRequested)
+							break;
+						if (entry is DirectoryInfo directory)
+							discovered.Add(directory);
+						else
+							found.Add((FileInfo)entry);
+					}
 				}
 				catch (DirectoryNotFoundException) {
-					// Deleted between discovery and enumeration — subfolder discovery
-					// below would fail the same way, and the initial folder's existence
-					// is checked by the caller.
-					continue;
+					// Deleted between discovery and enumeration — the initial folder's
+					// existence is checked by the caller.
+					return;
 				}
 				catch (Exception e) {
-					Logger.Instance.Warn($"Failed to list the files of '{currentFolder.FullName}' (files found before the error are kept, subfolders are still scanned): {e}");
+					listingFailed = true;
+					Logger.Instance.Warn($"Failed to list '{currentFolder.FullName}' (files found before the error are kept, subfolders are still scanned): {e}");
 				}
 
 				if (!recursive)
-					break;
+					return;
+				if (listingFailed) {
+					// The combined pass died partway, so its subfolder list is incomplete:
+					// list them separately, so one unreadable entry cannot hide the whole subtree (#876).
+					discovered.Clear();
+					try {
+						discovered.AddRange(currentFolder.EnumerateDirectories("*", listingOptions));
+					}
+					catch (DirectoryNotFoundException) { }
+					catch (Exception e) {
+						Logger.Instance.Warn($"Failed to list the subfolders of '{currentFolder.FullName}': {e}");
+					}
+				}
+
 				try {
-					foreach (DirectoryInfo subFolder in currentFolder.EnumerateDirectories("*", directoryEnumerationOptions)
-						.Where(d => !excludeFolders.Any(x => {
-							if (x.IndexOfAny(['*', '?']) < 0)
-								return d.FullName.Equals(x, StringComparison.OrdinalIgnoreCase);
-							bool hasSeparator = x.Contains(Path.DirectorySeparatorChar) || x.Contains(Path.AltDirectorySeparatorChar);
-							return hasSeparator
-								? System.IO.Enumeration.FileSystemName.MatchesSimpleExpression(x, d.FullName)
-								: System.IO.Enumeration.FileSystemName.MatchesSimpleExpression(x, d.Name);
-						}))) {
+					foreach (DirectoryInfo subFolder in discovered) {
 						if (cancellationToken.IsCancellationRequested)
 							break;
+						if (IsExcluded(subFolder))
+							continue;
 						// Attributes come prepopulated from the enumeration — no extra syscall.
 						FileAttributes attributes = subFolder.Attributes;
 						// Hidden AND System only (see HiddenSystemFolder); System alone is scanned.
-						if ((attributes & HiddenSystemFolder) == HiddenSystemFolder) {
-							skippedHiddenSystem++;
+						// Linux has no such attributes; a drive's trash is known by its name there.
+						if ((attributes & HiddenSystemFolder) == HiddenSystemFolder ||
+							IsDriveTrashFolder(subFolder.Name)) {
+							Interlocked.Increment(ref skippedHiddenSystem);
 							continue;
 						}
 						if (ignoreReadonly && (attributes & FileAttributes.ReadOnly) != 0) {
-							skippedReadonly++;
+							Interlocked.Increment(ref skippedReadonly);
 							continue;
 						}
 						if (ignoreReparsePoints && (attributes & FileAttributes.ReparsePoint) != 0) {
-							skippedReparse++;
+							Interlocked.Increment(ref skippedReparse);
 							continue;
 						}
-						subFolders.Enqueue(subFolder);
+						enqueue(subFolder);
 					}
 				}
-				catch (DirectoryNotFoundException) { }
 				catch (Exception e) {
 					Logger.Instance.Warn($"Failed to list the subfolders of '{currentFolder.FullName}': {e}");
 				}
 			}
+
+			List<FileInfo> files = new();
+			DirectoryInfo root = new(initial);
+			if (maxParallelFolders <= 1) {
+				Queue<DirectoryInfo> subFolders = new();
+				subFolders.Enqueue(root);
+				while (subFolders.Count > 0) {
+					if (cancellationToken.IsCancellationRequested)
+						break;
+					ProcessFolder(subFolders.Dequeue(), files, subFolders.Enqueue);
+				}
+			}
+			else {
+				using BlockingCollection<DirectoryInfo> queue = new();
+				// Folders queued or being listed; the last one finishing ends the workers.
+				int pending = 1;
+				queue.Add(root);
+				void Enqueue(DirectoryInfo folder) {
+					Interlocked.Increment(ref pending);
+					queue.Add(folder);
+				}
+				// Dedicated threads: the workers block on network I/O and would starve the thread pool.
+				Task<List<FileInfo>>[] workers = new Task<List<FileInfo>>[maxParallelFolders];
+				for (int i = 0; i < workers.Length; i++) {
+					workers[i] = Task.Factory.StartNew(() => {
+						List<FileInfo> local = new();
+						try {
+							foreach (DirectoryInfo folder in queue.GetConsumingEnumerable(cancellationToken)) {
+								try {
+									ProcessFolder(folder, local, Enqueue);
+								}
+								finally {
+									if (Interlocked.Decrement(ref pending) == 0)
+										queue.CompleteAdding();
+								}
+							}
+						}
+						catch (OperationCanceledException) { }
+						return local;
+					}, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+				}
+				Task.WaitAll(workers);
+				foreach (Task<List<FileInfo>> worker in workers)
+					files.AddRange(worker.Result);
+			}
+
+			// Worker timing must not change the result: relinking moved files later picks the first
+			// match in processing order, so the order has to be deterministic.
+			files.Sort((a, b) => string.CompareOrdinal(a.FullName, b.FullName));
 
 			if (skippedHiddenSystem + skippedReadonly + skippedReparse > 0) {
 				var reasons = new List<string>(3);
@@ -292,6 +363,12 @@ namespace VDF.Core.Utils {
 		[DllImport("shell32.dll", CharSet = CharSet.Auto)]
 		internal static extern int SHFileOperation(ref SHFILEOPSTRUCT FileOp);
 
+		[DllImport("libc", EntryPoint = "realpath")]
+		static extern IntPtr RealPath([MarshalAs(UnmanagedType.LPUTF8Str)] string path, IntPtr resolvedPath);
+
+		[DllImport("libc", EntryPoint = "geteuid")]
+		static extern uint GetEffectiveUserId();
+
 		/// <summary>
 		/// Moves a file to the system trash/recycle bin on Linux and macOS.
 		/// Returns true if the file was successfully moved to trash, false if trash is unavailable
@@ -306,41 +383,123 @@ namespace VDF.Core.Utils {
 			return false;
 		}
 
+		/// <summary>True for the folders Linux keeps a drive's trashed files in: .Trash and .Trash-$uid.</summary>
+		internal static bool IsDriveTrashFolder(ReadOnlySpan<char> name) => OperatingSystem.IsLinux() &&
+			(name is ".Trash" || (name.StartsWith(".Trash-") && uint.TryParse(name[7..], NumberStyles.None, null, out _)));
+
+		/// <summary>
+		/// Directory.EnumerateFiles without the files in a drive's trash: deleted files must not be
+		/// counted, or offered as the new place of a missing one.
+		/// </summary>
+		internal static IEnumerable<string> EnumerateFilesOutsideTrash(string root, EnumerationOptions options) =>
+			new FileSystemEnumerable<string>(root, (ref FileSystemEntry e) => e.ToSpecifiedFullPath(), options) {
+				ShouldIncludePredicate = (ref FileSystemEntry e) => !e.IsDirectory,
+				ShouldRecursePredicate = (ref FileSystemEntry e) => !IsDriveTrashFolder(e.FileName)
+			};
+
+		// Freedesktop.org Trash specification: https://specifications.freedesktop.org/trash/latest/
+		[SupportedOSPlatform("linux")]
 		static bool MoveToTrashLinux(string filePath) {
-			// Freedesktop.org Trash specification: https://specifications.freedesktop.org/trash-spec/
 			string dataHome = Environment.GetEnvironmentVariable("XDG_DATA_HOME")
 				?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "share");
-			string filesDir = Path.Combine(dataHome, "Trash", "files");
-			string infoDir = Path.Combine(dataHome, "Trash", "info");
+			return MoveToTrashLinux(filePath, Path.Combine(dataHome, "Trash"));
+		}
 
+		[SupportedOSPlatform("linux")]
+		internal static bool MoveToTrashLinux(string filePath, string homeTrash) {
 			try {
-				Directory.CreateDirectory(filesDir);
-				Directory.CreateDirectory(infoDir);
+				filePath = Path.GetFullPath(filePath);
+				// Only the folder is resolved: a file that is itself a symlink is trashed as the link.
+				string realDir = ResolveSymlinks(Path.GetDirectoryName(filePath)!);
+				string realPath = Path.Combine(realDir, Path.GetFileName(filePath));
+				var drives = DriveInfo.GetDrives();
+				string topDir = GetTopDir(realDir, drives);
+
+				bool homeUsable = TryCreateTrash(homeTrash);
+				if (homeUsable && GetTopDir(ResolveSymlinks(homeTrash), drives) == topDir)
+					return TryMoveIntoTrash(realPath, homeTrash, filePath);
+
+				// Network files are not trashed; the delete confirmation tells the user so.
+				// .NET counts fuseblk as network too, but those are local disks (NTFS through ntfs-3g).
+				var drive = new DriveInfo(topDir);
+				if ((drive.DriveType != DriveType.Network || drive.DriveFormat == "fuseblk") && MoveToTopDirTrash(realPath, topDir))
+					return true;
+				// A path that only looks like it is on the home partition is copied: false means permanent deletion.
+				return homeUsable && IsOnSameFileSystem(filePath, homeTrash) && TryMoveIntoTrash(realPath, homeTrash, filePath);
+			}
+			catch {
+				return false;
+			}
+		}
+
+		/// <summary>
+		/// Moves a file to the trash of the partition mounted at <paramref name="topDir"/>:
+		/// the administrator's .Trash/$uid if .Trash passes the checks the specification
+		/// demands (sticky bit set, not a symlink), otherwise .Trash-$uid.
+		/// </summary>
+		[SupportedOSPlatform("linux")]
+		internal static bool MoveToTopDirTrash(string realPath, string topDir) {
+			uint uid = GetEffectiveUserId();
+			string originalPath = Path.GetRelativePath(topDir, realPath);
+			var shared = new DirectoryInfo(Path.Combine(topDir, ".Trash"));
+			if (shared.Exists && shared.LinkTarget == null && (shared.UnixFileMode & UnixFileMode.StickyBit) != 0 &&
+				TryMoveIntoTopDir(Path.Combine(shared.FullName, $"{uid}")))
+				return true;
+			return TryMoveIntoTopDir(Path.Combine(topDir, $".Trash-{uid}"));
+
+			// Others may be able to write to topDir, so folders they planted there must not receive the file.
+			bool TryMoveIntoTopDir(string trashDir) =>
+				TryCreateTrash(trashDir) &&
+				HardLinkUtils.IsDirectoryOwnedBy(trashDir, uid) &&
+				HardLinkUtils.IsDirectoryOwnedBy(Path.Combine(trashDir, "files"), uid) &&
+				HardLinkUtils.IsDirectoryOwnedBy(Path.Combine(trashDir, "info"), uid) &&
+				TryMoveIntoTrash(realPath, trashDir, originalPath);
+		}
+
+		[SupportedOSPlatform("linux")]
+		static bool TryCreateTrash(string trashDir) {
+			try {
+				// The mode only applies to the last folder of a path, so each one is created on its own.
+				foreach (string dir in new[] { trashDir, Path.Combine(trashDir, "files"), Path.Combine(trashDir, "info") })
+					Directory.CreateDirectory(dir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+				return true;
+			}
+			catch {
+				return false;
+			}
+		}
+
+		[SupportedOSPlatform("linux")]
+		static bool TryMoveIntoTrash(string filePath, string trashDir, string originalPath) {
+			string fileName = Path.GetFileName(filePath);
+			string newName = fileName;
+			string destPath, infoPath;
+			FileStream info;
+			try {
+				for (int counter = 1; ; counter++) {
+					destPath = Path.Combine(trashDir, "files", newName);
+					infoPath = Path.Combine(trashDir, "info", newName + ".trashinfo");
+					try {
+						if (!File.Exists(destPath)) {
+							// Creating the info file reserves the name, also against other programs.
+							info = new FileStream(infoPath, FileMode.CreateNew);
+							break;
+						}
+					}
+					catch (IOException) when (File.Exists(infoPath)) { }
+					newName = $"{Path.GetFileNameWithoutExtension(fileName)}_{counter}{Path.GetExtension(fileName)}";
+				}
 			}
 			catch {
 				return false;
 			}
 
-			// If the file is on a different filesystem (e.g. network share), skip trash
-			// to avoid downloading the entire file to the local trash directory.
-			if (!IsOnSameFileSystem(filePath, filesDir))
-				return false;
-
-			string fileName = Path.GetFileName(filePath);
-			string destPath = Path.Combine(filesDir, fileName);
-			string infoPath = Path.Combine(infoDir, fileName + ".trashinfo");
-
-			// Resolve name conflicts
-			int counter = 1;
-			while (File.Exists(destPath) || File.Exists(infoPath)) {
-				string newName = $"{Path.GetFileNameWithoutExtension(fileName)}_{counter++}{Path.GetExtension(fileName)}";
-				destPath = Path.Combine(filesDir, newName);
-				infoPath = Path.Combine(infoDir, newName + ".trashinfo");
-			}
-
-			string trashInfo = $"[Trash Info]\nPath={filePath}\nDeletionDate={DateTime.Now:yyyy-MM-ddTHH:mm:ss}\n";
+			// The specification wants the path escaped as in URLs.
+			string escapedPath = Uri.EscapeDataString(originalPath).Replace("%2F", "/");
+			string trashInfo = $"[Trash Info]\nPath={escapedPath}\nDeletionDate={DateTime.Now:yyyy-MM-ddTHH:mm:ss}\n";
 			try {
-				File.WriteAllText(infoPath, trashInfo);
+				using (var writer = new StreamWriter(info))
+					writer.Write(trashInfo);
 				File.Move(filePath, destPath);
 				return true;
 			}
@@ -364,6 +523,130 @@ namespace VDF.Core.Utils {
 			catch {
 				return true; // assume same filesystem on error — let File.Move decide
 			}
+		}
+
+		/// <summary>
+		/// True when <paramref name="path"/> and <paramref name="other"/> differ only by case and/or
+		/// Unicode normalization form (NFC vs NFD) and <paramref name="path"/> is the stale spelling
+		/// left behind by such a rename of a file or folder. File.Exists can't tell: on case- and
+		/// normalization-insensitive volumes (default APFS, SMB shares) it still resolves the old
+		/// spelling. Only the segments where the two paths differ are checked against the real
+		/// directory entries, so a differently spelled shared prefix (e.g. the include folder typed
+		/// in another case) doesn't count against either path. Normalization never adds or removes
+		/// separators, so both paths have the same segments. A scan checks every new file, so it can
+		/// pass <paramref name="folderListings"/> to list each folder only once.
+		/// </summary>
+		internal static bool IsStaleSpellingOf(string path, string other, Dictionary<string, HashSet<string>>? folderListings = null) {
+			if (path.Equals(other, StringComparison.Ordinal) ||
+				!NormalizeOrSelf(path).Equals(NormalizeOrSelf(other), StringComparison.OrdinalIgnoreCase))
+				return false;
+			// Missing (deleted, or the drive is offline) is not a spelling question.
+			if (!File.Exists(path))
+				return false;
+			// IgnoreInaccessible would turn a folder that can't be listed (permissions, or macOS
+			// withholding network-volume access) into an empty listing, which reads as "renamed".
+			var options = new EnumerationOptions { AttributesToSkip = 0, IgnoreInaccessible = false };
+			string? p = path, o = other;
+			while (p != null && o != null && !p.Equals(o, StringComparison.Ordinal)) {
+				string? parent = Path.GetDirectoryName(p);
+				if (parent == null)
+					return false;
+				string name = Path.GetFileName(p);
+				if (!name.Equals(Path.GetFileName(o), StringComparison.Ordinal)) {
+					try {
+						if (folderListings == null || !folderListings.TryGetValue(parent, out var names)) {
+							// Enumerate rather than pass `name` as a search pattern: '*' and '?' are legal
+							// in macOS/Linux file names and would act as wildcards.
+							names = Directory.EnumerateFileSystemEntries(parent, "*", options)
+								.Select(e => Path.GetFileName(e)).ToHashSet(StringComparer.Ordinal);
+							if (folderListings != null)
+								folderListings[parent] = names;
+						}
+						if (!names.Contains(name))
+							return true;
+					}
+					catch {
+						return false;
+					}
+				}
+				p = parent;
+				o = Path.GetDirectoryName(o);
+			}
+			return false;
+		}
+
+		/// <summary>
+		/// <paramref name="path"/> with each segment spelled as its directory listing spells it.
+		/// Segments that don't exist, already match exactly, or match more than one entry are left
+		/// as given; a segment is only respelled when the volume resolves the given spelling to the
+		/// same entry, so a case-sensitive volume never redirects to a different folder. A drive
+		/// letter becomes upper case, as Windows and its folder pickers show it.
+		/// </summary>
+		internal static string ResolveOnDiskSpelling(string path) {
+			string? root = Path.GetPathRoot(path);
+			if (string.IsNullOrEmpty(root))
+				return path;
+			var options = new EnumerationOptions { AttributesToSkip = 0, IgnoreInaccessible = true };
+			string current = root.Length > 1 && root[1] == ':' && Path.VolumeSeparatorChar == ':' ? root.ToUpperInvariant() : root;
+			string[] segments = path[root.Length..].Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries);
+			for (int i = 0; i < segments.Length; i++) {
+				string segment = segments[i];
+				string given = Path.Combine(current, segment);
+				string spelled = segment;
+				try {
+					// Nothing below a missing folder exists either, and asking an unreachable server
+					// again for every further segment could wait for the same timeout each time.
+					if (!Path.Exists(given))
+						return Path.Combine([current, .. segments[i..]]);
+					var names = Directory.EnumerateFileSystemEntries(current, "*", options).Select(e => Path.GetFileName(e)).ToList();
+					if (!names.Contains(segment, StringComparer.Ordinal)) {
+						string key = NormalizeOrSelf(segment);
+						var matches = names.Where(n => NormalizeOrSelf(n).Equals(key, StringComparison.OrdinalIgnoreCase)).ToList();
+						if (matches.Count == 1)
+							spelled = matches[0];
+					}
+				}
+				catch { /* unreadable: keep the given spelling */ }
+				current = Path.Combine(current, spelled);
+			}
+			return current;
+		}
+
+		/// <summary>
+		/// <paramref name="s"/> in Unicode normalization form C, or unchanged when it holds invalid
+		/// UTF-16 (a lone surrogate from a mangled emoji, see <see cref="IsPathFFmpegSafe"/>), which
+		/// makes string.Normalize throw. Such names are compared as they are, so they are not
+		/// matched across normalization forms.
+		/// </summary>
+		internal static string NormalizeOrSelf(string s) {
+			try {
+				return s.Normalize();
+			}
+			catch (ArgumentException) {
+				return s;
+			}
+		}
+
+		static string ResolveSymlinks(string path) {
+			IntPtr resolved = RealPath(path, IntPtr.Zero);
+			if (resolved == IntPtr.Zero)
+				throw new IOException($"Failed to resolve '{path}'");
+			string result = Marshal.PtrToStringUTF8(resolved)!;
+			Marshal.FreeHGlobal(resolved); // free(3) on Unix
+			return result;
+		}
+
+		/// <summary>The highest folder a file in <paramref name="realDir"/> can be renamed to without copying it.</summary>
+		internal static string GetTopDir(string realDir, DriveInfo[] drives) {
+			// Whole folder names only: /home2 is not on the partition mounted at /home.
+			string mountPoint = drives.Select(d => d.Name)
+				.Where(name => (realDir + "/").StartsWith(name + "/", StringComparison.Ordinal))
+				.MaxBy(name => name.Length) ?? "/";
+			// A nested btrfs subvolume is not a mount, but has its own device number and needs a copy to leave.
+			string topDir = realDir;
+			while (topDir != mountPoint && Path.GetDirectoryName(topDir) is string parent && HardLinkUtils.AreOnSameDevice(topDir, parent))
+				topDir = parent;
+			return topDir;
 		}
 
 		static string GetMountPoint(string fullPath, DriveInfo[] drives) {

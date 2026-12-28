@@ -17,7 +17,6 @@
 using VDF.Core;
 using VDF.Core.AI;
 using VDF.Core.FFTools;
-using VDF.Core.Utils;
 using VDF.IntegrationTests.Fixtures;
 
 namespace VDF.IntegrationTests.FFTools;
@@ -45,21 +44,17 @@ public class CorruptFileFastFailTests {
 			Frames.Add((entry, positionKey, rgb224));
 	}
 
-	sealed class LogCollector : IDisposable {
-		readonly List<string> _messages = new();
-		public LogCollector() => Logger.Instance.LogEntryAdded += OnEntry;
-		void OnEntry(LogEntry entry) { lock (_messages) _messages.Add(entry.Message); }
-		public bool Any(string substring) {
-			lock (_messages) return _messages.Any(m => m.Contains(substring, StringComparison.Ordinal));
-		}
-		public void Dispose() => Logger.Instance.LogEntryAdded -= OnEntry;
-	}
-
 	static FileEntry EntryFor(string path) {
 		var entry = new FileEntry(path);
 		entry.mediaInfo = FFProbeEngine.GetMediaInfo(path, extendedLogging: false);
 		Assert.NotNull(entry.mediaInfo);
 		return entry;
+	}
+
+	/// <summary>Native is only believed about damaged files once it has decoded a good one this scan.</summary>
+	void ProveNativeWorks() {
+		Skip.If(_fixture.H264_8bit == null, "H264 test video not generated");
+		Assert.True(FfmpegEngine.GetGrayBytesFromVideo(EntryFor(_fixture.H264_8bit!), new List<float> { 0.5f }, 0, extendedLogging: false));
 	}
 
 	[SkippableFact]
@@ -72,6 +67,7 @@ public class CorruptFileFastFailTests {
 		FfmpegEngine.UseNativeBinding = true;
 		FfmpegEngine.HardwareAccelerationMode = FFHardwareAccelerationMode.none;
 		FfmpegEngine.CustomFFArguments = string.Empty;
+		ProveNativeWorks();
 
 		var entry = EntryFor(_fixture.H264_FullyCorrupted!);
 		var positions = new List<float> { 0.3f, 0.7f };
