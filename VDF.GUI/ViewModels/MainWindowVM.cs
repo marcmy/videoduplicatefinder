@@ -53,8 +53,8 @@ namespace VDF.GUI.ViewModels {
 		List<HashSet<string>> GroupBlacklist = new();
 		// Serializes scan-result exports: automatic backups (after deletes, marks,
 		// thumbnail retrieval) can overlap a user-triggered export, and both write the
-		// same .tmp file next to the target.
-		readonly SemaphoreSlim scanResultsExportGate = new(1, 1);
+		// same target on disk, including exports from another view model.
+		static readonly SemaphoreSlim scanResultsExportGate = new(1, 1);
 		public string BackupScanResultsFile =>
 			Path.Combine(CoreUtils.ResolveDatabaseFolder(SettingsFile.Instance.CustomDatabaseFolder), "backup.scanresults");
 		public string BlacklistedGroupsFile =>
@@ -1098,7 +1098,7 @@ namespace VDF.GUI.ViewModels {
 			throw new JsonException("Unknown scan results format");
 		}
 
-		async Task ExportScanResults(string? path = null, bool includeThumbnails = true, int thumbMaxEdge = 160, System.Text.Json.Serialization.Metadata.JsonTypeInfo<ScanResultsEnvelope>? envelopeTypeInfo = null) {
+		internal async Task ExportScanResults(string? path = null, bool includeThumbnails = true, int thumbMaxEdge = 160, System.Text.Json.Serialization.Metadata.JsonTypeInfo<ScanResultsEnvelope>? envelopeTypeInfo = null) {
 			path ??= await Utils.PickerDialogUtils.SaveFilePicker(new FilePickerSaveOptions() {
 				SuggestedStartLocation = await ApplicationHelpers.MainWindow.StorageProvider.TryGetFolderFromPathAsync(CoreUtils.CurrentFolder),
 				DefaultExtension = includeThumbnails ? ".zip" : ".json",
@@ -1110,6 +1110,7 @@ namespace VDF.GUI.ViewModels {
 			await scanResultsExportGate.WaitAsync();
 			IsBusy = true;
 			IsBusyOverlayText = App.Lang["Busy.SavingScanResults"];
+			string? error = null;
 
 			try {
 				long version = reviewAutosave.Version;
@@ -1132,14 +1133,15 @@ namespace VDF.GUI.ViewModels {
 					reviewAutosave.MarkSaved(version);
 			}
 			catch (Exception ex) {
-				string error = string.Format(App.Lang["Message.ExportScanResultsFailed"], ex);
+				error = string.Format(App.Lang["Message.ExportScanResultsFailed"], ex);
 				Logger.Instance.Error(error);
-				await MessageBoxService.Show(error);
 			}
 			finally {
 				IsBusy = false;
 				scanResultsExportGate.Release();
 			}
+			// Never hold the shared publication gate while waiting on a user dialog.
+			if (error != null) await MessageBoxService.Show(error);
 		}
 
 		/// <summary>
@@ -1149,9 +1151,10 @@ namespace VDF.GUI.ViewModels {
 		static long WriteScanResults(string path, ScanResultsEnvelope envelope,
 				System.Text.Json.Serialization.Metadata.JsonTypeInfo<ScanResultsEnvelope> typeInfo, bool includeThumbnails, Utils.ThumbPack? pack) {
 			long packLength = 0;
-			string tmp = path + ".tmp";
+			// Other application processes need a separate sibling temporary file too.
+			string tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
 			try {
-				using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None, 128 * 1024)) {
+				using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 128 * 1024)) {
 					if (!includeThumbnails) {
 						JsonSerializer.Serialize(fs, envelope, typeInfo);
 					}
