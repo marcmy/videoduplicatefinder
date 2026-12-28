@@ -47,14 +47,14 @@ namespace VDF.GUI.ViewModels {
 		} = string.Empty;
 
 		static string BuildAiComponentsStatusText() => AiComponents.GetState() switch {
-			AiComponentsState.Ready => string.Format(CultureInfo.InvariantCulture, App.Lang["Settings.AiComponents.Ready"], AiComponents.RuntimeVersion),
+			AiComponentsState.Ready => string.Format(CultureInfo.InvariantCulture, App.Lang["Settings.AiComponents.Ready"], AiComponents.RuntimeDescription),
 			AiComponentsState.RuntimeMissing => App.Lang["Settings.AiComponents.RuntimeMissing"],
 			AiComponentsState.ModelMissing => App.Lang["Settings.AiComponents.ModelMissing"],
 			AiComponentsState.Unsupported => App.Lang["Settings.AiComponents.Unsupported"],
 			_ => App.Lang["Settings.AiComponents.Missing"],
 		};
 
-		/// <summary>False on Intel Macs, where no download can make AI matching work.</summary>
+		/// <summary>False on platforms without a compatible ONNX Runtime build.</summary>
 		public bool AiComponentsSupported => AiComponents.IsSupported;
 
 		/// <summary>
@@ -81,9 +81,11 @@ namespace VDF.GUI.ViewModels {
 
 		void RefreshAiComponentsStatus() => AiComponentsStatusText = BuildAiComponentsStatusText();
 
+		// Locked during a scan: the download replaces model and runtime files the running
+		// scan may have loaded.
 		public ReactiveCommand<Unit, Unit> DownloadAiComponentsCommand => ReactiveCommand.CreateFromTask(async () => {
 			await DownloadAiComponentsAsync();
-		});
+		}, IsNotScanning);
 
 		internal async Task DownloadAiComponentsAsync() {
 			if (IsAiDownloadInProgress) return;

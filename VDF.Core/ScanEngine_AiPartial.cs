@@ -74,6 +74,7 @@ namespace VDF.Core {
 			var dense = new DenseEmbeddingStore.DenseRecord?[videos.Count];
 			int extracted = 0, cached = 0, failed = 0, skippedFailed = 0;
 			using (var embedder = new OnnxEmbedder(AiComponents.ModelPath)) {
+				Logger.Instance.Info($"AI partial detection embedder: {embedder.Description}");
 				object embedLock = new();
 				// Sampling keyframes for a large library runs for hours, and the sidecar used
 				// to be written only after the very last file - so a crash, or the kill that
@@ -111,7 +112,7 @@ namespace VDF.Core {
 						}
 						double duration = entry.mediaInfo!.Duration.TotalSeconds;
 						double interval = GetAiPartialIntervalSeconds(duration);
-						int frameCount = SampleDenseEmbeddings(entry.Path, interval, embedder, embedLock, out var embedded, out bool embedderFailed);
+						int frameCount = SampleDenseEmbeddings(entry, interval, embedder, embedLock, out var embedded, out bool embedderFailed);
 						if (frameCount < 0) {
 							// Already logged by the engine; partial embeddings are discarded so
 							// the record stays all-or-nothing like before.
@@ -141,9 +142,9 @@ namespace VDF.Core {
 				}
 
 				try {
-					// Per-drive concurrency (#857): this phase reads WHOLE files off disk
-					// (GetDenseAiFrames decodes the full video), so it must respect the same
-					// per-drive caps as the gather pass. The previous flat global degree let
+					// Per-drive concurrency (#857): this phase seeks keyframe after keyframe (the
+					// native sampler) or reads WHOLE files (the CLI sweep it falls back to), so it
+					// must respect the same per-drive caps as the gather pass. The previous flat global degree let
 					// every worker pile onto whatever drive the queue served next,
 					// seek-thrashing spinning disks and network shares.
 					List<DriveScanGroup> driveGroups = DriveScanPlanner.PartitionByDrive(videos);
@@ -228,7 +229,7 @@ namespace VDF.Core {
 		/// number when the file could not be decoded; <paramref name="embedderFailed"/> tells that
 		/// apart from a fault of the AI runtime.
 		/// </summary>
-		int SampleDenseEmbeddings(string path, double interval, OnnxEmbedder embedder, object embedLock, out List<byte[]> embedded, out bool embedderFailed) {
+		int SampleDenseEmbeddings(FileEntry entry, double interval, OnnxEmbedder embedder, object embedLock, out List<byte[]> embedded, out bool embedderFailed) {
 			// Frames stream straight from ffmpeg into 16-frame embedding batches of
 			// pooled buffers — at most one batch per worker is alive, instead of the
 			// whole 400-frame sweep (up to 60 MB, twice) the old code held (#878).
@@ -262,8 +263,7 @@ namespace VDF.Core {
 			}
 			int frameCount;
 			try {
-				frameCount = FfmpegEngine.StreamDenseAiFrames(path, interval, AiPartialMaxFramesPerFile,
-					Settings.ExtendedFFToolsLogging, frame => {
+				void OnFrame(byte[] frame) {
 						int slot = frames.Count;
 						frames.Add(Array.Empty<byte>());
 						if (filter.IsUsable(frame)) {
@@ -274,7 +274,16 @@ namespace VDF.Core {
 						}
 						else
 							FramePool.Shared.Return(frame);
-					}, cancelationTokenSource.Token);
+					}
+				frameCount = FfmpegEngine.StreamDenseAiFramesNative(entry, interval, AiPartialMaxFramesPerFile, Settings.ExtendedFFToolsLogging, OnFrame, cancelationTokenSource.Token);
+				if (frameCount == FfmpegEngine.DenseNativeUnavailable) {
+					foreach (byte[] frame in batch) FramePool.Shared.Return(frame);
+					batch.Clear();
+					batchSlots.Clear();
+					frames.Clear();
+					filter = new DenseFrameFilter();
+					frameCount = FfmpegEngine.StreamDenseAiFrames(entry.Path, interval, AiPartialMaxFramesPerFile, Settings.ExtendedFFToolsLogging, OnFrame, cancelationTokenSource.Token);
+				}
 				if (frameCount >= 0)
 					FlushBatch();
 			}

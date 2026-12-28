@@ -23,27 +23,87 @@ namespace VDF.Core.Tests.AI;
 public class AiComponentsTests {
 
 	[Fact]
-	public void RuntimeSources_AreTheMirrorThenMicrosoft_EachWithItsOwnPinnedHash() {
+	public void RuntimeSources_AreOfficialAndPinned_ForEverySupportedArchitecture() {
 		var hashes = new List<string>();
 		foreach (string platform in AiComponents.RuntimePackages.Keys) {
-			var sources = AiComponents.GetRuntimeSources(platform);
-
-			Assert.Equal(2, sources.Count);
-			Assert.StartsWith("https://github.com/0x90d/videoduplicatefinder/releases/download/", sources[0].Url.AbsoluteUri);
-			Assert.EndsWith($"/onnxruntime-{platform}-{AiComponents.RuntimeVersion}.zip", sources[0].Url.AbsoluteUri);
-			Assert.StartsWith($"https://github.com/microsoft/onnxruntime/releases/download/v{AiComponents.RuntimeVersion}/", sources[1].Url.AbsoluteUri);
-			Assert.EndsWith(platform.StartsWith("win") ? ".zip" : ".tgz", sources[1].Url.AbsoluteUri);
-			hashes.AddRange(sources.Select(s => s.Sha256));
+			var source = Assert.Single(AiComponents.GetRuntimeSources(platform, directML: false));
+			Assert.StartsWith($"https://github.com/microsoft/onnxruntime/releases/download/v{AiComponents.CpuRuntimeVersion}/", source.Url.AbsoluteUri);
+			Assert.EndsWith(platform.StartsWith("win") ? ".zip" : ".tgz", source.Url.AbsoluteUri);
+			hashes.Add(source.Sha256);
 		}
 		Assert.All(hashes, hash => Assert.Matches("^[0-9a-f]{64}$", hash));
-		Assert.Equal(hashes.Count, hashes.Distinct().Count()); // a hash pasted into the wrong line
+		Assert.Equal(hashes.Count, hashes.Distinct().Count());
+		var dmlX64 = Assert.Single(AiComponents.GetRuntimeSources("win-x64", directML: true));
+		var dmlArm64 = Assert.Single(AiComponents.GetRuntimeSources("win-arm64", directML: true));
+		Assert.Equal(dmlX64, dmlArm64); // one signed archive includes both architectures
+		Assert.StartsWith("https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.directml/", dmlX64.Url.AbsoluteUri);
+		Assert.EndsWith(".nupkg", dmlX64.Url.AbsoluteUri);
+		Assert.Matches("^[0-9a-f]{64}$", dmlX64.Sha256);
+		Assert.DoesNotContain(dmlX64.Sha256, hashes);
 	}
 
 	[Fact]
-	public void ManagedWrapper_IsTheVersionTheDownloadIsPinnedTo() {
+	public void ManagedWrapper_IsTheCompatibleCpuApiVersion() {
 		string? version = typeof(Microsoft.ML.OnnxRuntime.InferenceSession).Assembly
 			.GetCustomAttributes(false).OfType<System.Reflection.AssemblyInformationalVersionAttribute>().Single().InformationalVersion;
-		Assert.StartsWith(AiComponents.RuntimeVersion, version);
+		Assert.StartsWith(AiComponents.CpuRuntimeVersion, version);
+	}
+
+	[Theory]
+	[InlineData("win-x64")]
+	[InlineData("win-arm64")]
+	public void InstallDirectMLRuntime_ChoosesOnlyTheRequestedArchitecture(string platform) {
+		string temp = Directory.CreateTempSubdirectory("vdf-dml-archive").FullName;
+		string folder = Directory.CreateTempSubdirectory("vdf-dml-install").FullName;
+		try {
+			string native = $"runtimes/{platform}/native";
+			var archive = Archive(temp, "runtimes/win-x64/native/onnxruntime.dll", "runtimes/win-arm64/native/onnxruntime.dll",
+				"runtimes/win-x64/native/onnxruntime_providers_shared.dll", "runtimes/win-arm64/native/onnxruntime_providers_shared.dll", "LICENSE");
+			AiComponents.InstallRuntime(archive, "onnxruntime.dll", folder, native, "verified-directml");
+			Assert.Equal($"{native}/onnxruntime.dll", File.ReadAllText(Path.Combine(folder, "onnxruntime.dll")));
+			Assert.Equal($"{native}/onnxruntime_providers_shared.dll", File.ReadAllText(Path.Combine(folder, "onnxruntime_providers_shared.dll")));
+			Assert.Equal("verified-directml", File.ReadAllText(Path.Combine(folder, "runtime.version")));
+		}
+		finally {
+			Directory.Delete(temp, true);
+			Directory.Delete(folder, true);
+		}
+	}
+
+	[Fact]
+	public void RuntimeVersionMarker_FromUnverifiedRuntime_IsNotCurrent() {
+		Assert.EndsWith("-verified1", AiComponents.RuntimeVersionMarker);
+		Assert.NotEqual(AiComponents.CpuRuntimeVersion, AiComponents.RuntimeVersionMarker);
+	}
+
+	[Fact]
+	public void RuntimeDownloadPlan_TargetsPinnedVersionForCurrentPlatform() {
+		(Uri url, string archive, string? nativeDirectory) = AiComponents.GetRuntimeDownloadPlan();
+
+		Assert.Contains(AiComponents.RuntimeVersion, archive);
+		if (AiComponents.UsesDirectMLRuntime) {
+			// Windows: the DirectML build, published only on NuGet.
+			Assert.Equal(AiComponents.DirectMLRuntimeVersion, AiComponents.RuntimeVersion);
+			Assert.StartsWith("https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.directml/", url.AbsoluteUri);
+			Assert.EndsWith(".nupkg", archive);
+			Assert.StartsWith("runtimes/win-", nativeDirectory);
+			Assert.EndsWith("/native", nativeDirectory);
+			Assert.EndsWith("-directml-verified1", AiComponents.RuntimeVersionMarker);
+		}
+		else {
+			Assert.Equal(AiComponents.CpuRuntimeVersion, AiComponents.RuntimeVersion);
+			Assert.Contains("github.com/microsoft/onnxruntime/releases/download", url.AbsoluteUri);
+			Assert.Contains($"v{AiComponents.RuntimeVersion}", url.AbsoluteUri);
+			Assert.Null(nativeDirectory);
+			Assert.Equal(AiComponents.RuntimeVersion + "-verified1", AiComponents.RuntimeVersionMarker);
+			if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows)) {
+				Assert.StartsWith("onnxruntime-win-", archive);
+				Assert.EndsWith(".zip", archive);
+			}
+			else {
+				Assert.EndsWith(".tgz", archive);
+			}
+		}
 	}
 
 	/// <summary>Answers every request from a table; anything else is a 404.</summary>
@@ -183,28 +243,30 @@ public class AiComponentsTests {
 	}
 
 	[Theory]
-	[InlineData("osx-x64", false)]
+	[InlineData("osx-x64", true)]
+	[InlineData("linux-riscv64", false)]
 	[InlineData("osx-arm64", true)]
 	[InlineData("win-x64", true)]
 	[InlineData("win-arm64", true)]
 	[InlineData("linux-x64", true)]
 	[InlineData("linux-arm64", true)]
-	public void IsSupported_EveryReleasePlatformExceptIntelMacs(string platform, bool expected) {
+	public void IsSupported_EveryReleasePlatformAndRejectsUnknownPlatform(string platform, bool expected) {
 		AiComponents.TestPlatform.Value = platform;
-		Assert.Equal(expected, AiComponents.IsSupported);
+		try { Assert.Equal(expected, AiComponents.IsSupported); }
+		finally { AiComponents.TestPlatform.Value = null; }
 	}
 
 	[Fact]
-	public async Task IntelMac_SaysWhy_AndDownloadsNothing() {
+	public async Task UnsupportedPlatform_SaysWhy_AndDownloadsNothing() {
 		string folder = Path.Combine(Path.GetTempPath(), "vdf-ai-intel-" + Guid.NewGuid().ToString("N"));
-		AiComponents.TestPlatform.Value = "osx-x64";
+		AiComponents.TestPlatform.Value = "linux-riscv64";
 		AiComponents.TestAiFolder.Value = folder;
 
 		Assert.Equal(AiComponentsState.Unsupported, AiComponents.GetState());
 		Assert.False(AiComponents.IsReady);
-		Assert.Contains("Intel", Assert.Throws<PlatformNotSupportedException>(AiComponents.EnsureReady).Message);
+		Assert.Contains("linux-riscv64", Assert.Throws<PlatformNotSupportedException>(AiComponents.EnsureReady).Message);
 		var ex = await Assert.ThrowsAsync<PlatformNotSupportedException>(() => AiComponents.DownloadAsync(null, CancellationToken.None));
-		Assert.Contains("Intel", ex.Message);
+		Assert.Contains("linux-riscv64", ex.Message);
 		Assert.False(Directory.Exists(folder));
 	}
 
@@ -322,7 +384,7 @@ public class AiComponentsTests {
 	[Fact]
 	public void EnsureReady_RuntimeThatWillNotLoad_FailsBeforeTheScanStarts() {
 		string folder = BrokenRuntimeFolder();
-		File.WriteAllText(Path.Combine(folder, "runtime.version"), AiComponents.RuntimeVersion);
+		File.WriteAllText(Path.Combine(folder, "runtime.version"), AiComponents.RuntimeVersionMarker);
 		File.WriteAllBytes(Path.Combine(folder, AiComponents.ModelFileName), new byte[16]);
 		try {
 			AiComponents.TestAiFolder.Value = folder;

@@ -127,15 +127,17 @@ public class RetryFailedSamplingTests {
 		Assert.False(FfmpegEngine.NativeDisabledForSession);
 	}
 
-	[SkippableFact]
-	public void SuccessfulRetry_ClearsTheFailedMark() {
+	[SkippableTheory]
+	[InlineData(false)]
+	[InlineData(true)]
+	public void SuccessfulRetry_ClearsTheFailedMark(bool ai) {
 		Skip.If(!_fixture.FfmpegCliAvailable, _fixture.FfmpegNotFoundReason);
 		Skip.If(_fixture.H264_8bit == null, "H264 test video not generated");
 
 		using var guard = NativeSoftwareDecode();
 		var entry = EntryFor(_fixture.H264_8bit!, failedBefore: true);
 
-		Assert.True(FfmpegEngine.GetGrayBytesFromVideo(entry, Positions, 0, extendedLogging: false));
+		Assert.True(FfmpegEngine.GetGrayBytesFromVideo(entry, Positions, 0, extendedLogging: false, onSampleComplete: null, embeddingSink: ai ? new WantsAiFrames() : null));
 		Assert.Equal(Positions.Count, entry.grayBytes.Count);
 		Assert.False(entry.Flags.Has(EntryFlags.ThumbnailError));
 	}
