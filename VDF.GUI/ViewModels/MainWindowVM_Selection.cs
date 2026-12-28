@@ -148,14 +148,36 @@ namespace VDF.GUI.ViewModels {
 
 		public ReactiveCommand<Unit, Unit> CheckWhenIdenticalButSizeCommand => ReactiveCommand.Create(() => {
 			using var undoBatch = BeginSelectionUndoBatch();
-			ForEachGroupCluster(ScopedDuplicates(), (d, first) => d.EqualsButQuality(first), (first, cluster) => {
-				cluster.Add(first);
-				cluster = cluster.OrderBy(s => s.ItemInfo.SizeLong).ToList();
-				cluster[0].Checked = false;
-				for (int i = 1; i < cluster.Count; i++)
-					cluster[i].Checked = true;
-			});
+			CheckAllButSmallest(ScopedDuplicates(), identicalOnly: true, d => d.IsTombstone);
 		});
+
+		public ReactiveCommand<Unit, Unit> CheckLargestCommand => ReactiveCommand.Create(() => {
+			using var undoBatch = BeginSelectionUndoBatch();
+			CheckAllButSmallest(ScopedDuplicates(), identicalOnly: false, d => d.IsTombstone);
+		});
+
+		/// <summary>
+		/// Checks every file of a group but the smallest. With <paramref name="identicalOnly"/> only
+		/// among files that differ in nothing but their size: from 4.0 to 4.2.0 the command that
+		/// promises this compared the group alone and checked a 4K original next to a 480p copy (#973).
+		/// Without it, groups with a partial clip are left alone, since there the smallest file is an
+		/// excerpt and the rest of the video would be lost. "Already deleted" entries are never the
+		/// file that is kept, or the last real copy would be checked for deletion.
+		/// </summary>
+		internal static void CheckAllButSmallest(IEnumerable<DuplicateItemVM> scoped, bool identicalOnly, Func<DuplicateItemVM, bool> isTombstone) {
+			if (!identicalOnly)
+				scoped = scoped.GroupBy(d => d.ItemInfo.GroupId)
+					.Where(g => !g.Any(d => d.ItemInfo.Flags.HasFlag(DuplicateFlags.PartialClip)))
+					.SelectMany(g => g);
+			ForEachGroupCluster(scoped, (d, first) => identicalOnly ? d.EqualsButSize(first) : d.EqualsButQuality(first), (first, cluster) => {
+				cluster.Insert(0, first);
+				// A file of unknown or zero size is no copy worth keeping.
+				var keep = cluster.OrderBy(d => d.ItemInfo.SizeLong <= 0).ThenBy(d => d.ItemInfo.SizeLong).FirstOrDefault(d => !isTombstone(d));
+				if (keep == null) return;
+				foreach (var dup in cluster)
+					dup.Checked = !ReferenceEquals(dup, keep);
+			});
+		}
 
 		public ReactiveCommand<Unit, Unit> CheckOldestCommand => ReactiveCommand.Create(() => {
 			using var undoBatch = BeginSelectionUndoBatch();
@@ -285,6 +307,16 @@ namespace VDF.GUI.ViewModels {
 			});
 		});
 
+		/// <summary>The groups of all checked files the filter shows (#866).</summary>
+		public ReactiveCommand<Unit, Unit> MarkCheckedGroupsNotAMatchCommand => ReactiveCommand.CreateFromTask(async () => {
+			var items = CheckedItemsToDelete;
+			if (items.Count == 0) {
+				await MessageBoxService.Show(App.Lang["Message.NoMatchingDuplicates"]);
+				return;
+			}
+			await MarkGroupsAsNotAMatch(items.Select(d => d.ItemInfo.GroupId), alwaysAsk: true);
+		});
+
 		public ReactiveCommand<Unit, Unit> CreateSymbolLinksForCheckedItemsCommand => ReactiveCommand.Create(() => {
 			Dispatcher.UIThread.InvokeAsync(() => {
 				DeleteInternal(fromDisk: false, blackList: false, createSymbolLinksInstead: true);
@@ -329,7 +361,21 @@ namespace VDF.GUI.ViewModels {
 			await MessageBoxService.Show(App.Lang["Message.CleanupDryRunSaved"]);
 		});
 
+		/// <summary>
+		/// What "Move checked" and "Copy checked" act on. Checked files the results filter hides
+		/// stay where they are, as they do when deleting.
+		/// </summary>
+		List<DuplicateItemVM> CheckedItemsShown => Duplicates.Where(d => d.Checked && d.IsVisibleInFilter).ToList();
+
+		/// <summary>Says so before asking for a folder, instead of doing nothing afterwards.</summary>
+		async Task<bool> AnyCheckedItemShown() {
+			if (CheckedItemsShown.Count > 0) return true;
+			await MessageBoxService.Show(App.Lang["Message.NoMatchingDuplicates"]);
+			return false;
+		}
+
 		public ReactiveCommand<Unit, Unit> CopyCheckedItemsCommand => ReactiveCommand.CreateFromTask(async () => {
+			if (!await AnyCheckedItemShown()) return;
 			var result = await Utils.PickerDialogUtils.OpenDialogPicker(
 				new FolderPickerOpenOptions() {
 					Title = App.Lang["Dialog.SelectFolder"]
@@ -337,7 +383,7 @@ namespace VDF.GUI.ViewModels {
 
 			if (result == null || result.Count == 0) return;
 
-			var selectedItems = Duplicates.Where(s => s.Checked).ToList();
+			var selectedItems = CheckedItemsShown;
 			if (selectedItems.Count == 0) return;
 
 			IsBusy = true;
@@ -358,12 +404,15 @@ namespace VDF.GUI.ViewModels {
 			}
 			foreach (var (item, newPath) in renames)
 				item.ItemInfo.Path = newPath;
+			reviewAutosave.MarkChanged();
 			if (errorCounter > 0)
 				await MessageBoxService.Show(App.Lang["Message.CopyFailed"]);
 		});
 
-		public ReactiveCommand<Unit, Unit> MoveCheckedItemsCommand => ReactiveCommand.CreateFromTask(
-			() => MoveItemsToPickedFolderAsync(() => Duplicates.Where(s => s.Checked).ToList()));
+		public ReactiveCommand<Unit, Unit> MoveCheckedItemsCommand => ReactiveCommand.CreateFromTask(async () => {
+			if (await AnyCheckedItemShown())
+				await MoveItemsToPickedFolderAsync(() => CheckedItemsShown);
+		});
 
 		// Row context menu: moves the highlighted row(s), independent of the checkboxes.
 		// The file being relocated is typically the KEEPER - exactly the one you would
@@ -417,6 +466,7 @@ namespace VDF.GUI.ViewModels {
 			}
 			foreach (var (item, newPath) in renames)
 				item.ItemInfo.Path = newPath;
+			reviewAutosave.MarkChanged();
 			if (errorCounter > 0)
 				await MessageBoxService.Show(App.Lang["Message.MoveFailed"]);
 		}

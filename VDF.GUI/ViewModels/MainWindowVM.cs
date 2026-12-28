@@ -120,6 +120,9 @@ namespace VDF.GUI.ViewModels {
 			get => _IsScanning;
 			set {
 				if (value == _IsScanning) return;
+				// A pause ends with its scan, or the next one opens as paused while it runs.
+				if (!value)
+					IsPaused = false;
 				this.RaiseAndSetIfChanged(ref _IsScanning, value);
 				RaiseScannerStateChanged();
 				// Back on the Setup screen (scan aborted/stopped with no results):
@@ -151,7 +154,26 @@ namespace VDF.GUI.ViewModels {
 		bool _ShowThumbnailRetrievalProgressBar;
 		public bool ShowThumbnailRetrievalProgressBar {
 			get => _ShowThumbnailRetrievalProgressBar;
-			set => this.RaiseAndSetIfChanged(ref _ShowThumbnailRetrievalProgressBar, value);
+			set {
+				this.RaiseAndSetIfChanged(ref _ShowThumbnailRetrievalProgressBar, value);
+				this.RaisePropertyChanged(nameof(IsLoadingThumbnails));
+			}
+		}
+		int explicitThumbnailLoads;
+		/// <summary>Thumbnails are on their way, after a scan or on request: placeholders pulse only then.</summary>
+		public bool IsLoadingThumbnails => ShowThumbnailRetrievalProgressBar || explicitThumbnailLoads > 0;
+
+		/// <summary>Loads thumbnails the user asked for. Call on the UI thread.</summary>
+		async Task LoadThumbnailsAsync(IEnumerable<DuplicateItem> items) {
+			explicitThumbnailLoads++;
+			this.RaisePropertyChanged(nameof(IsLoadingThumbnails));
+			try {
+				await Scanner.RetrieveThumbnailsForItems(items);
+			}
+			finally {
+				explicitThumbnailLoads--;
+				this.RaisePropertyChanged(nameof(IsLoadingThumbnails));
+			}
 		}
 		public bool ShowThumbnailRetrievalProgress => !string.IsNullOrEmpty(ThumbnailRetrievalProgressText);
 		string _ThumbnailRetrievalProgressText = string.Empty;
@@ -436,6 +458,7 @@ namespace VDF.GUI.ViewModels {
 
 			Duplicates.CollectionChanged += Duplicates_CollectionChanged;
 			InitAnnouncements();
+			InitReviewAutosave();
 
 			scheduledScanTimer.Interval = TimeSpan.FromMinutes(1);
 			scheduledScanTimer.Tick += (_, __) => CheckScheduledScan();
@@ -501,6 +524,7 @@ namespace VDF.GUI.ViewModels {
 				checkedCountByGroup.Clear();
 				selectionUndoStack.Clear();
 			}
+			reviewAutosave.MarkChanged();
 			RaiseScannerStateChanged();
 		}
 
@@ -536,11 +560,13 @@ namespace VDF.GUI.ViewModels {
 				DuplicatesCheckedCounter += addedChecked;
 				DuplicatesCheckedSizeInternal += addedCheckedSize;
 			}
+			reviewAutosave.MarkChanged();
 			RaiseScannerStateChanged();
 		}
 
 		void DuplicateItemVM_PropertyChanged(object? sender, PropertyChangedEventArgs e) {
 			if (e.PropertyName != nameof(DuplicateItemVM.Checked) || sender == null) return;
+			reviewAutosave.MarkChanged();
 			RecordCheckedChangeForUndo((DuplicateItemVM)sender);
 			if (((DuplicateItemVM)sender).Checked) {
 				DuplicatesCheckedCounter++;
@@ -593,6 +619,7 @@ namespace VDF.GUI.ViewModels {
 			ThumbnailProgressCurrent = 0;
 			ThumbnailProgressMax = 0;
 			ShowThumbnailRetrievalProgressBar = false;
+			reviewAutosave.MarkChanged(); // the rows now refer to their previews
 #pragma warning disable CS4014
 			if (SettingsFile.Instance.BackupAfterListChanged)
 				ExportScanResults(BackupScanResultsFile);
@@ -606,27 +633,44 @@ namespace VDF.GUI.ViewModels {
 			await MessageBoxService.Show(App.Lang["Message.DatabaseCleaned"]);
 		}
 
+		/// <summary>
+		/// Asks whether to keep the results, and returns false when the user would rather not
+		/// close. The backup on disk goes only once the answer is known: it used to be deleted
+		/// before the question, so Cancel, or Windows ending VDF while it was open, lost it.
+		/// </summary>
 		public async Task<bool> SaveScanResults() {
-			if (Duplicates.Count == 0 || !SettingsFile.Instance.AskToSaveResultsOnExit) {
-				try { Utils.ThumbCacheHelpers.Provider?.FlushIndex(); } catch { }
+			closing = true; // a timed save must not bring back a backup that is deleted here
+			try {
+				MessageBoxButtons? answer = MessageBoxButtons.No;
+				if (Duplicates.Count == 0 || !SettingsFile.Instance.AskToSaveResultsOnExit)
+					try { Utils.ThumbCacheHelpers.Provider?.FlushIndex(); } catch { }
+				else
+					answer = await MessageBoxService.Show(App.Lang["Message.SaveResultsPrompt"],
+						MessageBoxButtons.Yes | MessageBoxButtons.No | MessageBoxButtons.Cancel);
+
+				if (answer == MessageBoxButtons.Yes)
+					await ExportScanResults(BackupScanResultsFile);
+				else if (answer == MessageBoxButtons.No) {
+					await scanResultsExportGate.WaitAsync(); // a save already running would write it again
+					try { DeleteResultBackups(); }
+					finally { scanResultsExportGate.Release(); }
+				}
+				else {
+					closing = false;
+					return false;
+				}
 				return true;
 			}
-			MessageBoxButtons? result = await MessageBoxService.Show(App.Lang["Message.SaveResultsPrompt"],
-				MessageBoxButtons.Yes | MessageBoxButtons.No | MessageBoxButtons.Cancel);
-			if (result == null || result == MessageBoxButtons.Cancel) {
-				return false;
+			catch {
+				closing = false;
+				throw;
 			}
-			if (result != MessageBoxButtons.Yes) {
-				return true;
-			}
-			await ExportScanResults(BackupScanResultsFile);
-			return true;
 		}
 
-		public void RestoreBackupScanResults() {
-			if (File.Exists(BackupScanResultsFile))
-				ImportScanResultsIncludingThumbnails(BackupScanResultsFile);
-		}
+		public Task RestoreBackupScanResults() =>
+			File.Exists(BackupScanResultsFile) || File.Exists(ReviewProgressFile)
+				? ImportScanResultsIncludingThumbnails(BackupScanResultsFile)
+				: Task.CompletedTask;
 
 		/// <summary>
 		/// Tells the user when startup had to fall back to default settings because the
@@ -1032,10 +1076,9 @@ namespace VDF.GUI.ViewModels {
 			await scanResultsExportGate.WaitAsync();
 			IsBusy = true;
 			IsBusyOverlayText = App.Lang["Busy.SavingScanResults"];
-			var dir = Path.GetDirectoryName(path)!;
-			var tmp = Path.Combine(dir, Path.GetFileName(path) + ".tmp");
 
 			try {
+				long version = reviewAutosave.Version;
 				var snapshot = Duplicates.ToList();
 				var envelope = new ScanResultsEnvelope { Version = ScanResultsEnvelope.CurrentVersion, Items = snapshot };
 				var typeInfo = envelopeTypeInfo ?? GuiJsonFieldsContext.Default.ScanResultsEnvelope;
@@ -1045,33 +1088,14 @@ namespace VDF.GUI.ViewModels {
 				// the automatic backup used to freeze the GUI for its entire duration
 				// (it runs on the UI thread right after "Thumbnail loading complete" and
 				// after every deletion batch).
+				bool isBackup = path == BackupScanResultsFile;
 				await Task.Run(() => {
-					using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None, 128 * 1024)) {
-						if (!includeThumbnails) {
-							JsonSerializer.Serialize(fs, envelope, typeInfo);
-						}
-						else {
-							using var zip = new ZipArchive(fs, ZipArchiveMode.Create, leaveOpen: false);
-							var jsonEntry = zip.CreateEntry("scan.json", CompressionLevel.NoCompression);
-							using (var es = jsonEntry.Open())
-								JsonSerializer.Serialize(es, envelope, typeInfo);
-
-							if (pack != null) {
-								// Snapshot under the pack lock is cheap (length + index); the
-								// multi-GB copy itself runs lock-free so thumbnail loads in
-								// the UI stay responsive during a backup.
-								var (packLength, indexJson) = pack.SnapshotForExport();
-								var packEntry = zip.CreateEntry("thumbs.pack", CompressionLevel.NoCompression);
-								using (var es = packEntry.Open())
-									pack.CopyPackTo(es, packLength);
-								var idxEntry = zip.CreateEntry("thumbs.idx", CompressionLevel.NoCompression);
-								using (var es = idxEntry.Open())
-									es.Write(indexJson, 0, indexJson.Length);
-							}
-						}
-					}
-					File.Move(tmp, path, overwrite: true);
+					long packLength = WriteScanResults(path, envelope, typeInfo, includeThumbnails, pack);
+					if (isBackup)
+						FullBackupWritten(path, packLength);
 				});
+				if (isBackup)
+					reviewAutosave.MarkSaved(version);
 			}
 			catch (Exception ex) {
 				string error = string.Format(App.Lang["Message.ExportScanResultsFailed"], ex);
@@ -1079,9 +1103,49 @@ namespace VDF.GUI.ViewModels {
 				await MessageBoxService.Show(error);
 			}
 			finally {
-				try { if (File.Exists(tmp)) File.Delete(tmp); } catch { /* ignore */ }
 				IsBusy = false;
 				scanResultsExportGate.Release();
+			}
+		}
+
+		/// <summary>
+		/// Writes the results to a temporary file and then replaces <paramref name="path"/> with
+		/// it. Returns the size of the preview pack that went in.
+		/// </summary>
+		static long WriteScanResults(string path, ScanResultsEnvelope envelope,
+				System.Text.Json.Serialization.Metadata.JsonTypeInfo<ScanResultsEnvelope> typeInfo, bool includeThumbnails, Utils.ThumbPack? pack) {
+			long packLength = 0;
+			string tmp = path + ".tmp";
+			try {
+				using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None, 128 * 1024)) {
+					if (!includeThumbnails) {
+						JsonSerializer.Serialize(fs, envelope, typeInfo);
+					}
+					else {
+						using var zip = new ZipArchive(fs, ZipArchiveMode.Create, leaveOpen: false);
+						var jsonEntry = zip.CreateEntry("scan.json", CompressionLevel.NoCompression);
+						using (var es = jsonEntry.Open())
+							JsonSerializer.Serialize(es, envelope, typeInfo);
+
+						if (pack != null) {
+							// Snapshot under the pack lock is cheap (length + index); the
+							// multi-GB copy itself runs lock-free so thumbnail loads in
+							// the UI stay responsive during a backup.
+							(packLength, byte[] indexJson) = pack.SnapshotForExport();
+							var packEntry = zip.CreateEntry("thumbs.pack", CompressionLevel.NoCompression);
+							using (var es = packEntry.Open())
+								pack.CopyPackTo(es, packLength);
+							var idxEntry = zip.CreateEntry("thumbs.idx", CompressionLevel.NoCompression);
+							using (var es = idxEntry.Open())
+								es.Write(indexJson, 0, indexJson.Length);
+						}
+					}
+				}
+				File.Move(tmp, path, overwrite: true);
+				return packLength;
+			}
+			finally {
+				try { if (File.Exists(tmp)) File.Delete(tmp); } catch { /* ignore */ }
 			}
 		}
 
@@ -1091,10 +1155,10 @@ namespace VDF.GUI.ViewModels {
 				FileTypeFilter = [new FilePickerFileType("Scan Results") { Patterns = ["*.zip"] }]
 			});
 			if (string.IsNullOrEmpty(result)) return;
-			ImportScanResultsIncludingThumbnails(result);
+			await ImportScanResultsIncludingThumbnails(result);
 		});
 
-		async void ImportScanResultsIncludingThumbnails(string? path = null) {
+		internal async Task ImportScanResultsIncludingThumbnails(string? path = null) {
 			if (Duplicates.Count > 0) {
 				MessageBoxButtons? result = await MessageBoxService.Show(App.Lang["Message.ImportScanResultsClearConfirm"], MessageBoxButtons.Yes | MessageBoxButtons.No);
 				if (result != MessageBoxButtons.Yes) return;
@@ -1109,14 +1173,16 @@ namespace VDF.GUI.ViewModels {
 			if (string.IsNullOrEmpty(path)) return;
 
 			try {
-				using var stream = File.OpenRead(path);
+				bool isBackup = path == BackupScanResultsFile;
 				IsBusy = true;
 				IsBusyOverlayText = App.Lang["Busy.ImportScanResults"];
 
-				using var zip = ZipFile.OpenRead(path);
-				var json = zip.GetEntry("scan.json") ?? throw new Exception("scan.json missing");
+				// Our own backup can have a newer list next to it, and right after a scan only that.
+				var newerItems = isBackup ? await Task.Run(() => ReadReviewProgress(path)) : null;
+				using var zip = newerItems != null && !File.Exists(path) ? null : ZipFile.OpenRead(path);
 				// Parse and deserialize on a worker thread — large backups froze the UI (#789).
-				List<DuplicateItemVM> items = await Task.Run(() => {
+				List<DuplicateItemVM> items = newerItems ?? await Task.Run(() => {
+					var json = zip!.GetEntry("scan.json") ?? throw new Exception("scan.json missing");
 					using var js = json.Open();
 					using var doc = JsonDocument.Parse(js);
 					return ReadScanResultsItems(doc.RootElement);
@@ -1141,7 +1207,7 @@ namespace VDF.GUI.ViewModels {
 
 				// Validate ZIP entry paths to prevent path traversal (Zip Slip)
 				foreach (var entryName in new[] { "thumbs.pack", "thumbs.idx" }) {
-					var entry = zip.GetEntry(entryName);
+					var entry = zip?.GetEntry(entryName);
 					if (entry == null) continue;
 					string dest = Path.GetFullPath(Path.Combine(TempDirectory.Path, entryName));
 					if (!dest.StartsWith(Path.GetFullPath(TempDirectory.Path) + Path.DirectorySeparatorChar, StringComparison.Ordinal))
@@ -1156,8 +1222,12 @@ namespace VDF.GUI.ViewModels {
 
 				BuildActiveResultsView();
 				RefreshGroupStats();
+				if (isBackup) {
+					if (zip != null)
+						fullBackup = (path, Utils.ThumbCacheHelpers.Provider?.PackLength ?? 0);
+					reviewAutosave.MarkSaved(reviewAutosave.Version); // it just came from disk
+				}
 				IsBusy = false;
-				stream.Close();
 
 				await PromptLoadMissingThumbnails();
 			}
@@ -1204,7 +1274,7 @@ namespace VDF.GUI.ViewModels {
 			IsBusyOverlayText = App.Lang["Busy.LoadMissingThumbnails"];
 			try {
 				SyncCoreSettings();
-				await Scanner.RetrieveThumbnailsForItems(missing.Select(d => d.ItemInfo));
+				await LoadThumbnailsAsync(missing.Select(d => d.ItemInfo));
 			}
 			finally {
 				IsBusy = false;
@@ -1472,17 +1542,64 @@ namespace VDF.GUI.ViewModels {
 					return;
 				newName = FileUtils.SafePathCombine(fi.DirectoryName!, newName + fi.Extension);
 			}
+			await RenameItem(currentItem, newName);
+		});
+
+		/// <summary>
+		/// Renames a result's file, replacing a file that has the new name. The database is saved in
+		/// the background: rewriting all of it took seconds per rename on a large library (#952).
+		/// </summary>
+		internal async Task RenameItem(DuplicateItemVM item, string newPath) {
+			string oldPath = item.ItemInfo.Path;
+			if (newPath == oldPath) return;
 			try {
-				ScanEngine.GetFromDatabase(currentItem.ItemInfo.Path, out var dbEntry);
-				fi.MoveTo(newName, true);
-				ScanEngine.UpdateFilePathInDatabase(newName, dbEntry!);
-				currentItem.ItemInfo.Path = newName;
-				ScanEngine.SaveDatabase();
+				await Task.Run(() => File.Move(oldPath, newPath, true));
+				if (ScanEngine.FindDatabaseEntry(oldPath) is { } dbEntry)
+					ScanEngine.UpdateFilePathInDatabase(newPath, dbEntry);
+				else // still, what is stored under the new name describes the replaced file
+					ScanEngine.RemoveFromDatabase(new FileEntry { Path = newPath });
+				item.ItemInfo.Path = newPath;
+				RemoveRowsReplacedBy(item);
+				reviewAutosave.MarkChanged();
 			}
 			catch (Exception e) {
 				await MessageBoxService.Show(e.Message);
+				return;
 			}
-		});
+			ReportFailedSave(ScanEngine.SaveDatabaseInBackground());
+		}
+
+		/// <summary>
+		/// Removes the row of a file whose name <paramref name="item"/> has taken. Left in the list it
+		/// points at the renamed file, and being the one to discard it is often checked: deleting the
+		/// checked files would delete the one that was kept.
+		/// </summary>
+		void RemoveRowsReplacedBy(DuplicateItemVM item) {
+			var comparison = CoreUtils.IsWindows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+			bool removed = false;
+			for (int i = Duplicates.Count - 1; i >= 0; i--)
+				if (!ReferenceEquals(Duplicates[i], item) && string.Equals(Duplicates[i].ItemInfo.Path, item.ItemInfo.Path, comparison)) {
+					Duplicates.RemoveAt(i);
+					removed = true;
+				}
+			if (!removed) return;
+			DropSingletonGroups();
+			RefreshGroupStats();
+			RefreshResultsView();
+		}
+
+		Task? reportedSave;
+		async void ReportFailedSave(Task save) {
+			if (ReferenceEquals(save, reportedSave)) return; // several renames can share one save
+			reportedSave = save;
+			try {
+				await save;
+			}
+			catch (Exception e) {
+				Logger.Instance.Error($"Saving the database failed: {e}");
+				await MessageBoxService.Show(e.Message);
+			}
+		}
 
 		public ReactiveCommand<Unit, Unit> ToggleCheckboxCommand => ReactiveCommand.Create(() => {
 			using var _ = BeginSelectionUndoBatch();
@@ -1502,6 +1619,13 @@ namespace VDF.GUI.ViewModels {
 			Architecture.Arm => "arm (32-bit ARM)",
 			_ => a.ToString()
 		};
+
+		/// <summary>
+		/// The files the lookup wants, all of them and under this platform's exact names: with one
+		/// missing the binding counts as not found (#932).
+		/// </summary>
+		static string RequiredLibraryNames =>
+			string.Join(", ", Core.FFTools.FFmpegNative.FFmpegHelper.GenerateLibraryFileNames());
 
 		public static string GetRequiredFfmpegPackage(string? vdfFolderPath = null) {
 			int avcodec = ffmpeg.LIBAVCODEC_VERSION_MAJOR;
@@ -1547,20 +1671,19 @@ Windows setup:
        {target}
   2) Download the FFmpeg {versionPart} shared build for {archPart}.
   3) Extract these DLLs into that 'bin' folder:
-       avcodec-*.dll, avformat-*.dll, avutil-*.dll, swresample-*.dll, swscale-*.dll";
+       {RequiredLibraryNames}";
 			}
 			else {
 				msg +=
-	@"
+	$@"
 
 Non-Windows setup:
   • Recommended: Check Github instructions
   • Use the shared libraries matching the required version/architecture.
   • Make sure the dynamic loader can find them (e.g., alongside your app binary,
     via rpath, or environment variables like LD_LIBRARY_PATH/DYLD_LIBRARY_PATH).
-  • Typical library names:
-      - Linux: libavcodec.so.*, libavformat.so.*, libavutil.so.*, libswresample.so.*, libswscale.so.*
-      - macOS: libavcodec.*.dylib, libavformat.*.dylib, libavutil.*.dylib, libswresample.*.dylib, libswscale.*.dylib";
+  • Required libraries:
+      {RequiredLibraryNames}";
 			}
 
 			return msg;
@@ -1577,14 +1700,7 @@ Non-Windows setup:
 			string versionPart = ffMajor == 0 ? "FFmpeg" : $"FFmpeg {ffMajor}.x";
 			string archPart = ArchString(RuntimeInformation.ProcessArchitecture);
 
-			// Library file names are platform-specific but not translatable (filenames).
-			string libNames = OperatingSystem.IsWindows()
-				? "avcodec-*.dll, avformat-*.dll, avutil-*.dll, swresample-*.dll, swscale-*.dll"
-				: OperatingSystem.IsMacOS()
-					? "libavcodec.*.dylib, libavformat.*.dylib, libavutil.*.dylib, libswresample.*.dylib, libswscale.*.dylib"
-					: "libavcodec.so.*, libavformat.so.*, libavutil.so.*, libswresample.so.*, libswscale.so.*";
-
-			return string.Format(App.Lang["Message.NativeFfmpegLibrariesMissing"], versionPart, archPart, libNames);
+			return string.Format(App.Lang["Message.NativeFfmpegLibrariesMissing"], versionPart, archPart, RequiredLibraryNames);
 		}
 
 		public ReactiveCommand<string, Unit> StartScanCommand => ReactiveCommand.CreateFromTask(async (string command) => {
@@ -1810,36 +1926,50 @@ Non-Windows setup:
 			get => this.WhenAnyValue(x => x.IsScanning);
 		}
 
-		public ReactiveCommand<Unit, Unit> MarkGroupAsNotAMatchCommand => ReactiveCommand.CreateFromTask(async () => {
-			if (GetSelectedDuplicateItem() is not DuplicateItemVM data) return;
-			await MarkGroupAsNotAMatch(data.ItemInfo.GroupId);
-		});
+		/// <summary>The groups of all highlighted rows (#866).</summary>
+		public ReactiveCommand<Unit, Unit> MarkGroupAsNotAMatchCommand => ReactiveCommand.CreateFromTask(() =>
+			MarkGroupsAsNotAMatch(GetSelectedDuplicates().Select(d => d.ItemInfo.GroupId)));
 
-		internal async Task MarkGroupAsNotAMatch(Guid gid) {
+		internal Task MarkGroupAsNotAMatch(Guid gid) => MarkGroupsAsNotAMatch([gid]);
+
+		/// <summary>
+		/// Marks whole groups, also the files in them that the filter hides: a mark covers a group
+		/// only when it names all of its files. Asks first when there is more than one group, or
+		/// always with <paramref name="alwaysAsk"/>.
+		/// </summary>
+		internal async Task MarkGroupsAsNotAMatch(IEnumerable<Guid> groupIds, bool alwaysAsk = false) {
 			try {
-				HashSet<string> blacklist = new HashSet<string>(PathComparer.ForCurrentPlatform);
-				foreach (DuplicateItemVM duplicateItem in Duplicates.Where(d => d.ItemInfo.GroupId == gid))
-					blacklist.Add(duplicateItem.ItemInfo.Path);
-				GroupBlacklist.Add(blacklist);
+				var gids = groupIds.ToHashSet();
+				if (gids.Count == 0) return;
+				if ((alwaysAsk || gids.Count > 1) &&
+					await MessageBoxService.Show(string.Format(App.Lang["Message.MarkNotMatchConfirm"], gids.Count),
+						MessageBoxButtons.Yes | MessageBoxButtons.No) != MessageBoxButtons.Yes)
+					return;
+
+				var items = Duplicates.Where(d => gids.Contains(d.ItemInfo.GroupId)).ToList();
+				var marks = items
+					.GroupBy(d => d.ItemInfo.GroupId)
+					.Select(g => g.Select(d => d.ItemInfo.Path).ToHashSet(PathComparer.ForCurrentPlatform))
+					.ToList();
+				if (marks.Count == 0) return;
+				GroupBlacklist.AddRange(marks);
 				try {
 					await BlacklistStore.SaveAsync(BlacklistedGroupsFile, GroupBlacklist);
 				}
 				catch (Exception e) {
-					GroupBlacklist.Remove(blacklist);
+					var added = marks.ToHashSet<HashSet<string>>(ReferenceEqualityComparer.Instance);
+					GroupBlacklist.RemoveAll(added.Contains);
 					await MessageBoxService.Show(e.Message);
 					return;
 				}
 
-				// Remove all items in this group from the list
-				foreach (var path in blacklist.ToList())
-					for (int i = Duplicates.Count - 1; i >= 0; i--)
-						if (Duplicates[i].ItemInfo.GroupId == gid && Duplicates[i].ItemInfo.Path == path)
-							Duplicates.RemoveAt(i);
+				Duplicates.RemoveAll(items);
 
 				// Drop singleton groups
 				DropSingletonGroups();
 				RefreshGroupStats();
 				RefreshResultsView();
+				Announce(string.Format(App.Lang["A11y.Results.MarkedNotMatch"], marks.Count));
 
 				// Mirror the deletion path: keep backup.scanresults in sync so the mark
 				// survives a crash before the user gets to a clean exit.
@@ -1847,7 +1977,7 @@ Non-Windows setup:
 					await ExportScanResults(BackupScanResultsFile);
 			}
 			catch (Exception ex) {
-				Logger.Instance.Error($"MarkGroupAsNotAMatch failed: {ex}");
+				Logger.Instance.Error($"Marking groups as 'Not a match' failed: {ex}");
 			}
 		}
 
@@ -1938,14 +2068,14 @@ Non-Windows setup:
 			var items = Duplicates.Where(d => d.Checked).Select(vm => vm.ItemInfo).ToList();
 			if (items.Count == 0) return;
 			SyncCoreSettings();
-			await Scanner.RetrieveThumbnailsForItems(items);
+			await LoadThumbnailsAsync(items);
 		});
 
 		public ReactiveCommand<Unit, Unit> LoadThumbnailsForGroupCommand => ReactiveCommand.CreateFromTask(async () => {
 			if (GetSelectedDuplicateItem() is not DuplicateItemVM currentItem) return;
 			var items = Duplicates.Where(d => d.ItemInfo.GroupId == currentItem.ItemInfo.GroupId).Select(d => d.ItemInfo).ToList();
 			SyncCoreSettings();
-			await Scanner.RetrieveThumbnailsForItems(items);
+			await LoadThumbnailsAsync(items);
 		});
 
 		List<DuplicateItemVM> CheckedItemsToDelete => ScopedDuplicates().Where(d => d.Checked && d.IsVisibleInFilter).ToList();

@@ -25,7 +25,10 @@
         totalSize += groupTotal;
         potentialSavings += groupTotal - largest;
     }
-    long selectedSize = _selected.Sum(i => Math.Max(0, i.SizeLong));
+    // The buttons act on this, never on what the path filter hides.
+    var shownSelection = ShownSelection(filteredGroups);
+    long selectedSize = shownSelection.Sum(i => Math.Max(0, i.SizeLong));
+    int hiddenSelected = _selected.Count(allDuplicates.Contains) - shownSelection.Count;
     int renderIndex = 0;
 }
 
@@ -41,7 +44,8 @@ else {
         }
         <span class="result-count">
             @filteredGroups.Count group(s), @totalFiles file(s), @FormatSize(totalSize) — potential savings @FormatSize(potentialSavings)
-            @if (_selected.Count > 0) { <text> — @_selected.Count selected (@FormatSize(selectedSize))</text> }
+            @if (shownSelection.Count > 0 || hiddenSelected > 0) { <text> — @shownSelection.Count selected (@FormatSize(selectedSize))</text> }
+            @if (hiddenSelected > 0) { <span class="hidden-selection" title="Selected files in groups the path filter hides. Deleting, moving, linking and removing leave them alone.">+ @hiddenSelected hidden by the filter</span> }
         </span>
 
         @* Auto-select dropdown *@
@@ -51,10 +55,12 @@ else {
                 <div class="dropdown-overlay" @onclick="() => _autoSelectOpen = false"></div>
                 <div class="dropdown-menu">
                     <button @onclick="() => AutoSelect(AutoSelectMode.LowestQuality)">Lowest quality</button>
-                    <button @onclick="() => AutoSelect(AutoSelectMode.SmallestFile)">Smallest file</button>
+                    <button @onclick="() => AutoSelect(AutoSelectMode.SmallestFile)">Smallest files (keep largest)</button>
+                    <button @onclick="() => AutoSelect(AutoSelectMode.LargestFile)" title="Groups with a partial clip are left alone: their smallest file is only an excerpt">Largest files (keep smallest)</button>
                     <button @onclick="() => AutoSelect(AutoSelectMode.Oldest)">Oldest (keep newest)</button>
                     <button @onclick="() => AutoSelect(AutoSelectMode.Newest)">Newest (keep oldest)</button>
                     <button @onclick="() => AutoSelect(AutoSelectMode.HundredPercentEqual)">100% equal groups</button>
+                    <button @onclick="() => AutoSelect(AutoSelectMode.IdenticalExceptSize)" title="Only files with the same duration, resolution, formats, bitrate and frame rate">100% identical except size (keep smallest)</button>
                     <hr />
                     <button @onclick="InvertSelection">Invert selection</button>
                     <button @onclick="ClearSelection">Deselect all</button>
@@ -67,7 +73,7 @@ else {
         <button @onclick="ExpandAll" title="Expand all groups">Expand all</button>
         <button @onclick="ExportCsv" title="Download the results list as CSV">Export CSV</button>
 
-        @if (_selected.Count > 0) {
+        @if (shownSelection.Count > 0) {
             <div class="action-group">
                 <button @onclick="RemoveSelected">Remove from list</button>
                 <button @onclick="() => _confirmDelete = true" class="danger-outline" disabled="@Scan.FileOpRunning">Delete (trash)</button>
@@ -96,7 +102,7 @@ else {
             <label>Destination folder:
                 <input @bind="_moveDestination" placeholder="/path/to/destination" class="@(Directory.Exists(_moveDestination) ? "input-valid" : "")" />
             </label>
-            <button class="primary" @onclick="MoveSelected" disabled="@(string.IsNullOrWhiteSpace(_moveDestination) || Scan.FileOpRunning)">Move @_selected.Count file(s)</button>
+            <button class="primary" @onclick="MoveSelected" disabled="@(string.IsNullOrWhiteSpace(_moveDestination) || Scan.FileOpRunning)">Move @shownSelection.Count file(s)</button>
             <button @onclick="() => _showMovePanel = false">Cancel</button>
         </div>
     }
@@ -107,7 +113,7 @@ else {
             <span>Replace each selected file with a link to the best remaining file of its group:</span>
             <label><input type="radio" name="linktype" checked="@(!_linkHard)" @onchange="() => _linkHard = false" /> Symlink</label>
             <label><input type="radio" name="linktype" checked="@_linkHard" @onchange="() => _linkHard = true" /> Hardlink (same volume only)</label>
-            <button class="primary" @onclick="CreateLinksSelected" disabled="@Scan.FileOpRunning">Create links for @_selected.Count file(s)</button>
+            <button class="primary" @onclick="CreateLinksSelected" disabled="@Scan.FileOpRunning">Create links for @shownSelection.Count file(s)</button>
             <button @onclick="() => _showLinkPanel = false">Cancel</button>
         </div>
     }
@@ -116,7 +122,7 @@ else {
     @if (_confirmDelete || _confirmDeletePermanent) {
         bool perm = _confirmDeletePermanent;
         <div class="confirm-panel">
-            <strong>&#x26A0; @(perm ? "Permanently delete" : "Move to trash")  @_selected.Count file(s)?</strong>
+            <strong>&#x26A0; @(perm ? "Permanently delete" : "Move to trash")  @shownSelection.Count file(s)?</strong>
             @if (perm) { <span class="warn-text">This cannot be undone.</span> }
             <button class="danger" @onclick="() => ExecuteDelete(perm)">Confirm</button>
             <button @onclick="() => { _confirmDelete = false; _confirmDeletePermanent = false; }">Cancel</button>
@@ -131,19 +137,20 @@ else {
     @foreach (var group in filteredGroups) {
         var groupId = group.Key;
         var sortedItems = SortItems(group.ToList());
-        bool allGroupSelected = sortedItems.All(i => _selected.Contains(i));
+        var cards = VisibleCards(sortedItems);
+        bool allGroupSelected = cards.Count > 0 && cards.All(i => _selected.Contains(i));
         bool isCollapsed = _collapsedGroups.Contains(groupId);
         float maxSimilarity = sortedItems.Max(i => i.Similarity);
         long groupSize = sortedItems.Sum(i => Math.Max(0, i.SizeLong));
         int groupIndex = renderIndex++;
-        int hiddenCount = sortedItems.Count(i => _hiddenItems.Contains(i.Path));
+        int hiddenCount = sortedItems.Count - cards.Count;
         var hoveredMetric = _hoveredMetrics.GetValueOrDefault(groupId);
 
         <div class="dup-group @(groupIndex == _focusedGroup ? "focused" : "")" @key="groupId">
             <div class="dup-group-header">
                 <label class="group-select-all">
                     <input type="checkbox" checked="@allGroupSelected"
-                           @onchange="() => ToggleGroup(sortedItems, !allGroupSelected)" />
+                           @onchange="() => ToggleGroup(cards, !allGroupSelected)" />
                     @sortedItems.Count file(s) &#183; @FormatSize(groupSize)
                 </label>
                 <span class="similarity-badge @SimilarityClass(maxSimilarity)">
@@ -172,8 +179,7 @@ else {
 
             @if (!isCollapsed) {
                 <div class="dup-cards">
-                    @foreach (var item in sortedItems) {
-                        if (_hiddenItems.Contains(item.Path)) continue;
+                    @foreach (var item in cards) {
                         bool sel = _selected.Contains(item);
                         bool isBest = item.IsBestBitRateKbs || item.IsBestFrameSize;
 
@@ -189,7 +195,7 @@ else {
                                            @onchange="() => ToggleItem(item)" />
                                 </label>
                                 <div style="display:flex;gap:0.2rem;">
-                                    <button class="card-hide" @onclick="() => HideItem(item.Path)" title="Hide card">&#x1F441;</button>
+                                    <button class="card-hide" @onclick="() => HideItem(item)" title="Hide card">&#x1F441;</button>
                                     <button class="card-remove" @onclick="() => RemoveSingle(item)" title="Remove from list">&#x2715;</button>
                                 </div>
                             </div>
@@ -500,8 +506,9 @@ else {
             @(_selected.Contains(_menuItem) ? "Deselect" : "Select")
         </button>
         @if (_menuGroup != null) {
-            bool allSel = _menuGroup.All(i => _selected.Contains(i));
-            <button @onclick="() => { ToggleGroup(_menuGroup, !allSel); HideContextMenu(); }">
+            var menuCards = VisibleCards(_menuGroup);
+            bool allSel = menuCards.All(i => _selected.Contains(i));
+            <button @onclick="() => { ToggleGroup(menuCards, !allSel); HideContextMenu(); }">
                 @(allSel ? "Deselect group" : "Select group")
             </button>
         }
@@ -509,7 +516,7 @@ else {
             <button @onclick="() => { _ = OpenMetadata(_menuGroup); HideContextMenu(); }">Compare metadata</button>
         }
         <hr />
-        <button @onclick="() => { HideItem(_menuItem.Path); HideContextMenu(); }">Hide card</button>
+        <button @onclick="() => { HideItem(_menuItem); HideContextMenu(); }">Hide card</button>
         <button @onclick="() => RemoveSingle(_menuItem)">Remove from list</button>
     </div>
 }
@@ -562,7 +569,6 @@ else {
     const string MetricFps = "fps";
     const string MetricSize = "size";
 
-    enum AutoSelectMode { LowestQuality, SmallestFile, Oldest, Newest, HundredPercentEqual }
 
     protected override void OnInitialized() =>
         Scan.StateChanged += OnStateChanged;
@@ -600,9 +606,13 @@ else {
     }
 
     // === Selection ===
+    // A hidden card is never selected: hiding deselects, and selecting (possible in the metadata
+    // window, which lists the whole group) brings the card back. So nothing the user cannot see
+    // is deleted, and no link points to a file that is still marked for deletion.
     void ToggleItem(DuplicateItem item) {
-        if (!_selected.Remove(item))
-            _selected.Add(item);
+        if (_selected.Remove(item)) return;
+        _selected.Add(item);
+        _hiddenItems.Remove(item.Path);
     }
 
     void ToggleGroup(IEnumerable<DuplicateItem> items, bool select) {
@@ -614,21 +624,34 @@ else {
 
     void InvertSelection() {
         _autoSelectOpen = false;
-        foreach (var item in Scan.Duplicates.ToList()) {
-            if (!_selected.Remove(item))
-                _selected.Add(item);
-        }
+        foreach (var item in ShownItems())
+            ToggleItem(item);
     }
 
     void ClearSelection() {
         _autoSelectOpen = false;
-        _selected.Clear();
+        _selected.ExceptWith(ShownItems());
+    }
+
+    /// <summary>
+    /// The cards on the page: the groups the path filter shows, without hidden cards. Whatever acts on many files at once works
+    /// on these only, as in the desktop app: nobody can check what is not on the page.
+    /// </summary>
+    List<DuplicateItem> ShownItems() => VisibleCards(GetFilteredGroups().SelectMany(g => g));
+
+    List<DuplicateItem> ShownSelection(IEnumerable<IEnumerable<DuplicateItem>> groups) =>
+        groups.SelectMany(g => g).Where(_selected.Contains).ToList();
+
+    /// <summary>The files a button acts on. They leave the selection; selected files the filter hides stay in it.</summary>
+    List<DuplicateItem> TakeShownSelection() {
+        var items = ShownSelection(GetFilteredGroups());
+        _selected.ExceptWith(items);
+        return items;
     }
 
     // === Remove / Delete / Move ===
     void RemoveSelected() {
-        Scan.RemoveFromResults(_selected.ToList());
-        _selected.Clear();
+        Scan.RemoveFromResults(TakeShownSelection());
         ShowMsg("Removed from results list.", false);
     }
 
@@ -641,24 +664,21 @@ else {
     async Task ExecuteDelete(bool permanent) {
         _confirmDelete = false;
         _confirmDeletePermanent = false;
-        var toDelete = _selected.ToList();
-        _selected.Clear();
+        var toDelete = TakeShownSelection();
         var result = await Scan.DeleteItemsAsync(toDelete, permanent);
         ShowOpResult($"{result.Done} file(s) {(permanent ? "permanently deleted" : "moved to trash")}", result);
     }
 
     async Task MoveSelected() {
         _showMovePanel = false;
-        var toMove = _selected.ToList();
-        _selected.Clear();
+        var toMove = TakeShownSelection();
         var result = await Scan.MoveItemsAsync(toMove, _moveDestination);
         ShowOpResult($"{result.Done} file(s) moved to '{_moveDestination}'", result);
     }
 
     async Task CreateLinksSelected() {
         _showLinkPanel = false;
-        var toLink = _selected.ToList();
-        _selected.Clear();
+        var toLink = TakeShownSelection();
         var result = await Scan.CreateLinksAsync(toLink, _linkHard);
         ShowOpResult($"{result.Done} file(s) replaced with {(_linkHard ? "hardlinks" : "symlinks")}", result);
     }
@@ -736,7 +756,13 @@ else {
     void ExpandAll() => _collapsedGroups.Clear();
 
     // === QoL: Hide Cards ===
-    void HideItem(string path) => _hiddenItems.Add(path);
+    void HideItem(DuplicateItem item) {
+        _hiddenItems.Add(item.Path);
+        _selected.Remove(item);
+    }
+
+    List<DuplicateItem> VisibleCards(IEnumerable<DuplicateItem> items) =>
+        items.Where(i => !_hiddenItems.Contains(i.Path)).ToList();
 
     void ShowAllInGroup(List<DuplicateItem> items) {
         foreach (var item in items)
@@ -864,11 +890,9 @@ else {
 
     // === QoL: Keep Best ===
     void KeepBest(List<DuplicateItem> items) {
+        items = VisibleCards(items);
         if (items.Count < 2) return;
-        var keeper = PickHighestQuality(items);
-        foreach (var item in items)
-            if (item.Path != keeper.Path)
-                _selected.Add(item);
+        AutoSelection.SelectAllBut(PickHighestQuality(items), items, _selected);
     }
 
     // === QoL: Sort Within Group ===
@@ -1011,7 +1035,8 @@ else {
             default:
                 if (int.TryParse(e.Key, out int num) && num >= 1 && num <= 9) {
                     if (_focusedGroup >= 0 && _focusedGroup < groups.Count) {
-                        var items = groups[_focusedGroup].ToList();
+                        // In the order the cards are shown in.
+                        var items = VisibleCards(SortItems(groups[_focusedGroup].ToList()));
                         if (num <= items.Count)
                             ToggleItem(items[num - 1]);
                     }
@@ -1023,39 +1048,7 @@ else {
     // === Auto-select ===
     void AutoSelect(AutoSelectMode mode) {
         _autoSelectOpen = false;
-        var all = Scan.Duplicates;
-        var processed = new HashSet<Guid>();
-
-        if (mode == AutoSelectMode.HundredPercentEqual) {
-            foreach (var grp in all.GroupBy(d => d.GroupId)) {
-                var items = grp.ToList();
-                if (items.All(i => i.Similarity >= 100f)) {
-                    for (int i = 1; i < items.Count; i++)
-                        _selected.Add(items[i]);
-                }
-            }
-            return;
-        }
-
-        foreach (var first in all) {
-            if (processed.Contains(first.GroupId)) continue;
-            var groupItems = all.Where(d => d.GroupId == first.GroupId).ToList();
-            if (groupItems.Count < 2) { processed.Add(first.GroupId); continue; }
-
-            DuplicateItem keeper = mode switch {
-                AutoSelectMode.LowestQuality => PickHighestQuality(groupItems),
-                AutoSelectMode.SmallestFile  => groupItems.OrderByDescending(d => d.SizeLong).First(),
-                AutoSelectMode.Oldest        => groupItems.OrderByDescending(d => d.DateCreated).First(),
-                AutoSelectMode.Newest        => groupItems.OrderBy(d => d.DateCreated).First(),
-                _                            => groupItems[0]
-            };
-
-            foreach (var item in groupItems)
-                if (item.Path != keeper.Path)
-                    _selected.Add(item);
-
-            processed.Add(first.GroupId);
-        }
+        AutoSelection.Apply(ShownItems(), mode, PickHighestQuality, _selected);
     }
 
     static readonly VDF.Core.Utils.QualityRanker.Criterion<DuplicateItem>[] WebCriteria = {
