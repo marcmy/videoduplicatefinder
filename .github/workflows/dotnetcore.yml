@@ -50,6 +50,7 @@ jobs:
       shell: pwsh
       run: |
         $ErrorActionPreference = 'Stop'
+        & .github/scripts/test-install-perf-ffmpeg.ps1
         . .github/scripts/install-perf-ffmpeg.ps1
         $project = [xml](Get-Content VDF.Core/VDF.Core.csproj -Raw)
         $binding = $project.SelectSingleNode("//PackageReference[@Include='FFmpeg.AutoGen']")
