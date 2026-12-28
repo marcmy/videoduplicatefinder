@@ -49,6 +49,7 @@ namespace VDF.Core.FFTools {
 			Logger.Instance.Info(FormatProcessTimingLog(file, position, isGrayByte, hardwareRequested, hardwarePolicy, bytes, totalMs));
 
 		internal static bool ShouldAttemptNativeSingleFrameExtraction(FfmpegSettings settings) =>
+			!settings.ForceProcessDecode &&
 			ShouldUseNativeBinding;
 
 		internal static bool ShouldLogNativeSuccessTiming(bool extendedLogging) =>

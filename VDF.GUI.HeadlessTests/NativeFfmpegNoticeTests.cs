@@ -19,6 +19,7 @@
 
 using Avalonia.Controls;
 using Avalonia.LogicalTree;
+using VDF.Core;
 using VDF.Core.Utils;
 using VDF.GUI.Data;
 using VDF.GUI.ViewModels;
@@ -37,8 +38,9 @@ public class NativeFfmpegNoticeTests {
 				: OperatingSystem.IsMacOS() ? $"lib{l.Item1}.{l.Item2}.dylib"
 				: $"lib{l.Item1}.so.{l.Item2}");
 
-	[Fact]
+	[SkippableFact]
 	public Task Startup_NativeBindingNextToAnOlderFfmpeg_SaysSo() => HeadlessUi.Run(async () => {
+		Skip.If(ScanEngine.NativeFFmpegExists, "The FFmpeg that the native binding needs is installed, so there is no mismatch to report");
 		// The update path: native binding on, VDF's folder still holding the FFmpeg 8 an older
 		// VDF downloaded. The startup check has to tell the user, not leave them to find out.
 		var (window, vm) = HeadlessUi.Shell();
@@ -72,6 +74,20 @@ public class NativeFfmpegNoticeTests {
 			foreach (string file in planted)
 				File.Delete(file);
 		}
+	});
+
+	/// <summary>
+	/// The lookup wants every library the binding maps. The messages named five of the seven, so
+	/// copying exactly the files they asked for ended in the same message again (#932).
+	/// </summary>
+	[Fact]
+	public Task TheMessagesNameEveryLibraryTheLookupWants() => HeadlessUi.Run(() => {
+		string[] required = VDF.Core.FFTools.FFmpegNative.FFmpegHelper.GenerateLibraryFileNames();
+		Assert.Contains(required, f => f.Contains("avdevice"));
+		Assert.Contains(required, f => f.Contains("avfilter"));
+
+		foreach (string message in new[] { MainWindowVM.GetNativeLibrariesMissingMessage(), MainWindowVM.GetRequiredFfmpegPackage() })
+			Assert.All(required, file => Assert.Contains(file, message));
 	});
 
 	[Fact]

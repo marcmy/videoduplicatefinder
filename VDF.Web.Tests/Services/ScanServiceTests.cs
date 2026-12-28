@@ -38,7 +38,7 @@ public sealed class ScanServiceTests : IDisposable {
 	}
 
 	internal static FileEntry MakeEntry(string name) => new() {
-		_Path = TestPaths.Native(@"C:\vdf-webtests\" + name),
+		_Path = TestPaths.Local(@"C:\vdf-webtests\" + name),
 		FileSize = 1000,
 		invalid = false,
 		IsImage = false,

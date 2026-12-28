@@ -28,4 +28,6 @@ public static class TestPaths {
 			return windowsPath;
 		return "/" + windowsPath[0] + windowsPath[2..].Replace('\\', '/');
 	}
+
+	public static string Local(string windowsPath) => Native(windowsPath);
 }

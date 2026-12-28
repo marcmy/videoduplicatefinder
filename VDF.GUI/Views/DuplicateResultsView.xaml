@@ -309,14 +309,14 @@
         <NumericUpDown
             Width="110" FontSize="12"
             AutomationProperties.Name="{Binding Source={x:Static local:App.Lang}, Path=[A11y.Results.SimilarityFrom]}"
-            FormatString="\{0\}%" Maximum="100" Minimum="0"
+            TextConverter="{x:Static mvvm:FractionTextConverter.Percent}" Maximum="100" Minimum="0"
             Value="{Binding FilterSimilarityFrom}" />
         <TextBlock Margin="4,0" VerticalAlignment="Center" FontSize="12"
                    Text="{Binding Source={x:Static local:App.Lang}, Path=[MainWindow.Filter.To]}" />
         <NumericUpDown
             Width="110" FontSize="12"
             AutomationProperties.Name="{Binding Source={x:Static local:App.Lang}, Path=[A11y.Results.SimilarityTo]}"
-            FormatString="\{0\}%" Maximum="100" Minimum="0"
+            TextConverter="{x:Static mvvm:FractionTextConverter.Percent}" Maximum="100" Minimum="0"
             Value="{Binding FilterSimilarityTo}" />
         <ToggleButton
             Classes="chip"
@@ -362,6 +362,9 @@
               <MenuItem
                   Command="{Binding CheckNewestCommand}"
                   Header="{Binding Source={x:Static local:App.Lang}, Path=[MainWindow.Selection.CheckNewest]}" />
+              <MenuItem
+                  Command="{Binding CheckLargestCommand}"
+                  Header="{Binding Source={x:Static local:App.Lang}, Path=[MainWindow.Selection.CheckLargest]}" />
               <MenuItem IsEnabled="False" FontSize="11"
                   Header="{Binding Source={x:Static local:App.Lang}, Path=[Results.AutoSelect.AcrossResults]}" />
               <MenuItem
@@ -708,8 +711,8 @@
                     CommandParameter="{Binding Group}"
                     Header="{Binding Source={x:Static local:App.Lang}, Path=[Results.Group.CheckAll]}" />
                 <MenuItem
-                    Command="{Binding $parent[UserControl].((vm:MainWindowVM)DataContext).MarkGroupHeaderNotAMatchCommand}"
-                    CommandParameter="{Binding Group}"
+                    Command="{Binding $parent[UserControl].((vm:MainWindowVM)DataContext).MarkRowNotAMatchCommand}"
+                    CommandParameter="{Binding}"
                     Header="{Binding Source={x:Static local:App.Lang}, Path=[MainWindow.ContextMenu.MarkNotMatch]}"
                     InputGesture="{Binding Source={x:Static Settings:KeyboardShortcutManager.Instance}, Path=[MarkGroupAsNotAMatch]}" />
               </ContextMenu>
@@ -735,6 +738,7 @@
                     IsVisible="{Binding Source={x:Static Settings:SettingsFile.Instance}, Path=ShowThumbnailColumn}">
                 <Border
                     Classes="skeleton-shimmer"
+                    Classes.loading="{Binding $parent[UserControl].((vm:MainWindowVM)DataContext).IsLoadingThumbnails}"
                     Margin="0,4,8,4"
                     Background="#18808080">
                   <Border.Height>
@@ -1172,6 +1176,9 @@
                 <MenuItem
                     Command="{Binding RemoveCheckedItemsFromListAndBlacklistCommand}"
                     Header="{Binding Source={x:Static local:App.Lang}, Path=[MainWindow.ContextMenu.RemoveFromListAndExclude]}" />
+                <MenuItem
+                    Command="{Binding MarkCheckedGroupsNotAMatchCommand}"
+                    Header="{Binding Source={x:Static local:App.Lang}, Path=[MainWindow.ContextMenu.MarkCheckedNotMatch]}" />
                 <Separator />
                 <MenuItem
                     Command="{Binding CreateSymbolLinksForCheckedItemsCommand}"
@@ -1233,9 +1240,16 @@
                      Text="{Binding ThumbnailRetrievalProgressText}" />
           <ProgressBar Width="90" Height="5"
                        AutomationProperties.Name="{Binding ThumbnailRetrievalProgressText}"
-                       IsIndeterminate="{Binding !ThumbnailProgressMax}"
                        Maximum="{Binding ThumbnailProgressMax, Mode=OneWay}"
-                       Value="{Binding ThumbnailProgressCurrent, Mode=OneWay}" />
+                       Value="{Binding ThumbnailProgressCurrent, Mode=OneWay}">
+            <!-- The total is 0 again once loading is done, and a hidden bar keeps animating (#976). -->
+            <ProgressBar.IsIndeterminate>
+              <MultiBinding Converter="{x:Static BoolConverters.And}">
+                <Binding Path="ShowThumbnailRetrievalProgress" />
+                <Binding Path="!ThumbnailProgressMax" />
+              </MultiBinding>
+            </ProgressBar.IsIndeterminate>
+          </ProgressBar>
         </StackPanel>
       </DockPanel>
     </Border>

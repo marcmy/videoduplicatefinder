@@ -40,6 +40,7 @@ sealed class FfmpegStaticStateGuard : IDisposable {
 		FfmpegEngine.UseNativeBinding = _useNativeBinding;
 		FfmpegEngine.HardwareAccelerationMode = _hwMode;
 		FfmpegEngine.CustomFFArguments = _customArgs;
+		FfmpegEngine.beforeNativeOpen = null;
 		Environment.SetEnvironmentVariable("VDF_FORCE_NATIVE_GRAYBYTE_CPU", _forceNativeGrayByteCpu);
 		Environment.SetEnvironmentVariable("VDF_DISABLE_NATIVE_GRAYBYTE_GPU_SCALE", _disableNativeGrayByteGpuScale);
 	}

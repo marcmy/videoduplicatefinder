@@ -37,7 +37,6 @@ using VDF.GUI.ViewModels;
 
 namespace VDF.GUI.Views {
 	public class MainWindow : Window {
-		bool keepBackupFile;
 		bool hasExited;
 		DispatcherTimer? settingsSaveDebounce;
 
@@ -346,12 +345,7 @@ namespace VDF.GUI.Views {
 		}
 
 		async void ConfirmClose() {
-			try {
-				if (!keepBackupFile)
-					File.Delete(ApplicationHelpers.MainWindowDataContext.BackupScanResultsFile);
-			}
-			catch { }
-			if (keepBackupFile = await ApplicationHelpers.MainWindowDataContext.SaveScanResults()) {
+			if (await ApplicationHelpers.MainWindowDataContext.SaveScanResults()) {
 				Closing -= MainWindow_Closing;
 				ApplicationHelpers.CurrentApplicationLifetime.Shutdown();
 			}
@@ -361,6 +355,7 @@ namespace VDF.GUI.Views {
 			if (hasExited) return;
 			hasExited = true;
 			SettingsFile.SaveSettings();
+			Core.ScanEngine.FinishPendingSave();
 		}
 
 		void MainWindow_Startup(object? sender, ControlledApplicationLifetimeStartupEventArgs e) {

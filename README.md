@@ -33,6 +33,10 @@ In **Settings → Partial Clip Detection**, check **Enable Partial Clip Detectio
 
 > **Note:** Partial clip detection requires audio tracks in both files. Videos without audio are skipped — for those, see the visual variant under **AI Matching** below.
 
+Comparing every pair of a large library is the slowest part of a scan, so the audio comparison results are kept in `PartialClipCache.bin` next to the scan database. A rescan only compares pairs that involve a new or changed video. A clip that just misses the threshold has its audio read once more, and that outcome is kept too, unless the clip could not be read. Changing the ratio, the audio similarity or the folder match setting discards the cache once, and scanning a different set of folders starts the comparison over for the files that are not in that scan. The file is safe to delete: the next scan just compares everything again.
+
+Visual confirmation decodes frames of both videos for every candidate pair, which on a network share can take longer than the audio comparison. Its similarities are kept in `PartialClipVisualCache.bin`, so a rescan only decodes pairs that involve a new or changed video (a changed size or modification date counts). Changing the minimum visual similarity keeps the cache; switching pHash on or off, upgrading FFmpeg or changing the custom FFmpeg arguments discards it once. Results are kept per decoding mode (native library or FFmpeg process), and a pair whose frames could not all be decoded, or needed the per-frame fallback, is checked again next scan. Results of videos outside the current scan (another set of folders, or already grouped) are kept for as long as the videos are in the scan database, and the cache is not used (and not rewritten) when FFmpeg's version cannot be read. This file is safe to delete too.
+
 ---
 
 # AI Matching (optional)
@@ -40,7 +44,7 @@ In **Settings → Partial Clip Detection**, check **Enable Partial Clip Detectio
 VDF can additionally compare videos with neural image embeddings (a [DINOv2](https://github.com/facebookresearch/dinov2) vision model running via [ONNX Runtime](https://onnxruntime.ai/)). The classic comparison stays authoritative — the AI pass only **adds** pairs it is confident about, so enabling it never hides results you would otherwise get. It is good at exactly the cases pixel-based methods miss:
 
 - **Transformed copies** — cropped, mirrored, zoomed, letterboxed, color-graded or otherwise heavily edited versions of the same video. Pairs found this way are marked with an **AI** chip in the results.
-- **Visual partial detection** — finds trimmed cuts and clips contained in longer recordings by matching sampled keyframes with a consistent time offset. Unlike the audio-based partial clip detection above, this also works on silent, muted and re-dubbed videos. Matches appear with the same **Clip Offset** column.
+- **Visual partial detection** — finds trimmed cuts and clips contained in longer recordings by matching sampled keyframes with a consistent time offset, and then comparing the footage itself at that position. Unlike the audio-based partial clip detection above, this also works on silent, muted and re-dubbed videos. Matches appear with the same **Clip Offset** column.
 
 ### Enabling it
 
@@ -51,22 +55,22 @@ Both switches are independent and off by default:
 | AI matching (additional pass) | Settings → Matching | off | Enables the embedding comparison on top of the selected classic mode. |
 | AI similarity threshold (%) | Settings → Matching | 94 | How similar two files' embeddings must be. Lower to ~92 to find more aggressively edited copies at a slightly higher false-positive risk. |
 | Detect partial duplicates visually (AI) | Settings → Partial Clip Detection | off | Dense keyframe matching for trimmed/embedded clips, no audio needed. |
-| AI frame hit threshold (%) | Settings → Partial Clip Detection | 89 | Per-keyframe similarity needed for a hit; at least 4 hits must agree on one time offset before two videos are paired. Raise it if unrelated videos get paired. |
+| AI frame hit threshold (%) | Settings → Partial Clip Detection | 89 | Per-keyframe similarity needed for a hit. Where several hits agree on one position, the footage there is compared, movement included, and only the same footage is reported. Lower it to find more heavily edited clips, at the cost of a longer scan. |
 
 CLI: `--ai-matching`, `--ai-percent`, `--ai-partial`, `--ai-partial-hit-percent`.
 
 ### Components, privacy & footprint
 
-- On first use VDF downloads two components (**~100 MB** once): the ONNX Runtime library from the [official Microsoft release](https://github.com/microsoft/onnxruntime/releases) and the embedding model (integrity-checked against a pinned SHA256). They are stored next to the scan database. The GUI asks before downloading; CLI/Web/Docker download automatically when an AI option is enabled.
+- On first use VDF downloads two components (**~35 MB** once): the [ONNX Runtime](https://github.com/microsoft/onnxruntime) library, taken unchanged from Microsoft's signed package, and the embedding model. Both are checked against a SHA256 that is fixed in VDF. They are stored next to the scan database. The GUI asks before downloading; CLI/Web/Docker download automatically when an AI option is enabled.
 - **Everything runs locally on your CPU.** No cloud services, no accounts, nothing is uploaded — the model analyzes your frames on your machine, full stop.
-- Cost: roughly 50 ms per file during hashing; embeddings are cached in the scan database (~2 KB per file), so rescans stay fast. Visual partial detection keeps its keyframe cache in a separate `DenseEmbeddings.db` sidecar (~25 KB per video) that cleans itself up.
-- Supported on all release platforms (Windows, Linux x64/ARM64, macOS Intel & Apple Silicon).
+- Cost: roughly 50 ms per file during hashing; embeddings are cached in the scan database (~2 KB per file), so rescans stay fast. Visual partial detection keeps its keyframe cache in a separate `DenseEmbeddings.db` sidecar (~25 KB per video) that cleans itself up. Comparing the footage takes a few seconds per candidate pair; the outcome is kept in `AiPartialVerifyCache.bin`, which is safe to delete.
+- Supported on Windows, Linux and macOS on x64 and ARM64. This fork retains a compatible pinned ONNX Runtime for DirectML and Intel Macs.
 
 ---
 
 # Downloads
 
-[Daily build](https://github.com/0x90d/videoduplicatefinder/releases/tag/4.1.x) — attachments are automatically rebuilt and replaced on every commit.
+[Daily build](https://github.com/0x90d/videoduplicatefinder/releases/tag/4.2.x) — attachments are automatically rebuilt and replaced on every commit.
 
 [Versioned releases](https://github.com/0x90d/videoduplicatefinder/releases) (tags like `v4.1.1`) are published now and then, and their files never change afterwards. Package managers and anyone who needs a fixed download should use those.
 
@@ -145,7 +149,7 @@ Same as the GUI: FFmpeg and FFprobe must be on your `PATH` or in the same direct
 
 ### Installation
 
-Download `CLI-<platform>` from the [releases page](https://github.com/0x90d/videoduplicatefinder/releases/tag/4.1.x) and extract it.
+Download `CLI-<platform>` from the [releases page](https://github.com/0x90d/videoduplicatefinder/releases/tag/4.2.x) and extract it.
 
 On Linux/macOS, make the binary executable:
 ```bash
@@ -247,7 +251,7 @@ FFmpeg and FFprobe are required. When running outside Docker, VDF.Web will attem
 
 ### Installation (self-contained archive)
 
-Download `Web-<platform>` from the [releases page](https://github.com/0x90d/videoduplicatefinder/releases/tag/4.1.x) and extract it.
+Download `Web-<platform>` from the [releases page](https://github.com/0x90d/videoduplicatefinder/releases/tag/4.2.x) and extract it.
 
 On Linux/macOS:
 ```bash
@@ -272,7 +276,7 @@ Web settings and login credentials are saved to:
 - Linux: `~/.config/VDF/` (or `$XDG_CONFIG_HOME/VDF/`)
 - macOS: `~/Library/Preferences/VDF/`
 
-The scan database (`ScannedFiles.db`) is stored next to the executable if that folder is writable; otherwise it falls back to:
+The scan database (`ScannedFiles.db`) and the partial clip caches next to it (`PartialClipCache.bin`, `PartialClipVisualCache.bin`, `AiPartialVerifyCache.bin`) are stored next to the executable if that folder is writable; otherwise they fall back to:
 - Windows: `%LOCALAPPDATA%\VDF\`
 - Linux: `~/.local/state/VDF/` (or `$XDG_STATE_HOME/VDF/`)
 - macOS: `~/Library/Application Support/VDF/`
@@ -305,6 +309,8 @@ docker run -d \
 Then open **http://localhost:8080** in your browser.
 Check the password with `docker logs vdf-web` and enter it to log in.
 Inside the Web UI, add `/media` (or whatever path you mounted) as a scan directory.
+
+To delete files from the Web UI, mount the folder without `:ro`. *Delete (trash)* then moves them to a hidden `.Trash-0` folder at the top of the mounted folder. The space is only freed once you delete that folder's content. *Delete permanently* frees it right away.
 
 To set your own password:
 ```bash
