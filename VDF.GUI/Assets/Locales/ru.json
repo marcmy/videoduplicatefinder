@@ -773,7 +773,7 @@
   "Settings.AiComponents.Missing": "Не загружено",
   "Settings.AiComponents.Unsupported": "Недоступно на этой платформе",
   "Message.AiComponentsMissingPrompt": "ИИ-сопоставление включено, но его компоненты (ONNX Runtime + модель, ~35 МБ) отсутствуют или устарели. Загрузить их сейчас?",
-  "Message.AiNotSupportedPrompt": "Для ИИ-сопоставления необходима версия ONNX Runtime для этой платформы.\n\nОтключить ИИ-сопоставление и выполнить сканирование без него?",
+  "Message.AiNotSupportedPrompt": "Для ИИ-сопоставления необходима версия ONNX Runtime для этой платформы. ({0})\n\nОтключить ИИ-сопоставление и выполнить сканирование без него?",
   "Message.AiDownloadPreparing": "Подготовка загрузки компонентов ИИ…",
   "Message.AiDownloadProgress": "Загрузка {0}: {1} / {2}",
   "Message.AiDownloadDone": "Компоненты ИИ готовы.\n\nУстановлено в: {0}",

@@ -104,7 +104,7 @@ namespace VDF.Core.AI {
 		internal static readonly AsyncLocal<string?> TestPlatform = new();
 
 		/// <summary>OS and architecture of this process, named as in <see cref="RuntimePackages"/>.</summary>
-		static string Platform => TestPlatform.Value ??
+		internal static string Platform => TestPlatform.Value ??
 			$"{(OperatingSystem.IsWindows() ? "win" : OperatingSystem.IsMacOS() ? "osx" : "linux")}-{RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant()}";
 
 		/// <summary>False where ONNX Runtime has no library, so AI matching cannot be set up at all.</summary>

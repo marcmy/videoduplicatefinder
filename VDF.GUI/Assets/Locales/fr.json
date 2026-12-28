@@ -773,7 +773,7 @@
 	"Settings.AiComponents.Missing": "Non téléchargé",
 	"Settings.AiComponents.Unsupported": "Non disponible sur cette plateforme",
 	"Message.AiComponentsMissingPrompt": "La correspondance IA est activée, mais ses composants (ONNX Runtime + modèle, ~35 Mo) sont manquants ou obsolètes. Les télécharger maintenant ?",
-	"Message.AiNotSupportedPrompt": "La correspondance IA nécessite une version d’ONNX Runtime pour cette plateforme.\n\nDésactiver la correspondance IA et analyser sans elle ?",
+	"Message.AiNotSupportedPrompt": "La correspondance IA nécessite une version d’ONNX Runtime pour cette plateforme. ({0})\n\nDésactiver la correspondance IA et analyser sans elle ?",
 	"Message.AiDownloadPreparing": "Préparation du téléchargement des composants IA...",
 	"Message.AiDownloadProgress": "Téléchargement de {0} : {1} / {2}",
 	"Message.AiDownloadDone": "Les composants IA sont prêts.\n\nInstallés dans : {0}",

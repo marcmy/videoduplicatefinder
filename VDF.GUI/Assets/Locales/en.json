@@ -773,7 +773,7 @@
 	"Settings.AiComponents.Missing": "Not downloaded",
 	"Settings.AiComponents.Unsupported": "Not available on this platform",
 	"Message.AiComponentsMissingPrompt": "AI matching is enabled, but its components (ONNX Runtime + model, ~35 MB) are missing or outdated. Download them now?",
-	"Message.AiNotSupportedPrompt": "AI matching requires an ONNX Runtime build for this platform.\n\nTurn AI matching off and scan without it?",
+	"Message.AiNotSupportedPrompt": "AI matching requires an ONNX Runtime build for this platform. ({0})\n\nTurn AI matching off and scan without it?",
 	"Message.AiDownloadPreparing": "Preparing AI component download...",
 	"Message.AiDownloadProgress": "Downloading {0}: {1} / {2}",
 	"Message.AiDownloadDone": "AI components are ready.\n\nInstalled to: {0}",

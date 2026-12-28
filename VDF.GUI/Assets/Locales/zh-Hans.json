@@ -773,7 +773,7 @@
 	"Settings.AiComponents.Missing": "尚未下载",
 	"Settings.AiComponents.Unsupported": "此平台不可用",
 	"Message.AiComponentsMissingPrompt": "AI 匹配已启用，但其组件（ONNX Runtime + 模型，约 35 MB）缺失或已过期。现在下载吗？",
-	"Message.AiNotSupportedPrompt": "AI 匹配需要适用于此平台的 ONNX Runtime 版本。\n\n要关闭 AI 匹配并在不使用它的情况下扫描吗？",
+	"Message.AiNotSupportedPrompt": "AI 匹配需要适用于此平台的 ONNX Runtime 版本。 ({0})\n\n要关闭 AI 匹配并在不使用它的情况下扫描吗？",
 	"Message.AiDownloadPreparing": "正在准备下载 AI 组件...",
 	"Message.AiDownloadProgress": "正在下载 {0}：{1} / {2}",
 	"Message.AiDownloadDone": "AI 组件已就绪。\n\n安装位置：{0}",

@@ -773,7 +773,7 @@
 	"Settings.AiComponents.Missing": "لم يتم التنزيل",
 	"Settings.AiComponents.Unsupported": "غير متاح على هذه المنصة",
 	"Message.AiComponentsMissingPrompt": "المطابقة بالذكاء الاصطناعي مفعّلة، لكن مكوناتها (ONNX Runtime والنموذج، نحو 35 MB) مفقودة أو قديمة. هل تريد تنزيلها الآن؟",
-	"Message.AiNotSupportedPrompt": "تتطلب مطابقة الذكاء الاصطناعي إصدار ONNX Runtime لهذه المنصة.\n\nهل تريد إيقاف المطابقة بالذكاء الاصطناعي والفحص بدونها؟",
+	"Message.AiNotSupportedPrompt": "تتطلب مطابقة الذكاء الاصطناعي إصدار ONNX Runtime لهذه المنصة. ({0})\n\nهل تريد إيقاف المطابقة بالذكاء الاصطناعي والفحص بدونها؟",
 	"Message.AiDownloadPreparing": "جارٍ تحضير تنزيل مكوّن الذكاء الاصطناعي...",
 	"Message.AiDownloadProgress": "جارٍ تنزيل {0}: {1} / {2}",
 	"Message.AiDownloadDone": "مكونات الذكاء الاصطناعي جاهزة.\n\nمكان التثبيت: {0}",

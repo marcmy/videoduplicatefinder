@@ -47,6 +47,9 @@ public class AiNotSupportedTests {
 	[InlineData(MessageBoxButtons.Yes, true)]
 	[InlineData(MessageBoxButtons.No, false)]
 	public Task UnsupportedPlatform_ScanWithAi_OffersOneWithout(MessageBoxButtons answer, bool starts) => HeadlessUi.Run(async () => {
+		// Materialize the shell before overriding settings. Its first-use initialization
+		// can reload defaults, so the test must work both alone and in the full suite.
+		HeadlessUi.Shell();
 		var settings = SettingsFile.Instance;
 		bool matching = settings.UseAiMatching, partial = settings.EnableAiPartialDetection;
 		AiComponents.TestPlatform.Value = "linux-riscv64";
@@ -69,6 +72,9 @@ public class AiNotSupportedTests {
 
 	[Fact]
 	public Task UnsupportedPlatform_ScanWithoutAi_StartsWithoutAsking() => HeadlessUi.Run(async () => {
+		// Materialize the shell before overriding settings. Its first-use initialization
+		// can reload defaults, so the test must work both alone and in the full suite.
+		HeadlessUi.Shell();
 		var settings = SettingsFile.Instance;
 		bool matching = settings.UseAiMatching, partial = settings.EnableAiPartialDetection;
 		AiComponents.TestPlatform.Value = "linux-riscv64";

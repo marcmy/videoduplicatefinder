@@ -67,7 +67,7 @@ namespace VDF.GUI.ViewModels {
 			if (!settings.NeedsAiComponents || AiComponents.IsReady)
 				return true;
 			if (!AiComponents.IsSupported) {
-				if (await MessageBoxService.Show(App.Lang["Message.AiNotSupportedPrompt"], MessageBoxButtons.Yes | MessageBoxButtons.No) != MessageBoxButtons.Yes)
+				if (await MessageBoxService.Show(string.Format(CultureInfo.InvariantCulture, App.Lang["Message.AiNotSupportedPrompt"], AiComponents.Platform), MessageBoxButtons.Yes | MessageBoxButtons.No) != MessageBoxButtons.Yes)
 					return false;
 				settings.UseAiMatching = false;
 				settings.EnableAiPartialDetection = false;

@@ -773,7 +773,7 @@
 	"Settings.AiComponents.Missing": "Nicht heruntergeladen",
 	"Settings.AiComponents.Unsupported": "Auf dieser Plattform nicht verfügbar",
 	"Message.AiComponentsMissingPrompt": "Der KI-Abgleich ist aktiviert, aber seine Komponenten (ONNX Runtime + Modell, ~35 MB) fehlen oder sind veraltet. Jetzt herunterladen?",
-	"Message.AiNotSupportedPrompt": "Der KI-Abgleich benötigt eine Version von ONNX Runtime für diese Plattform.\n\nKI-Abgleich ausschalten und ohne ihn scannen?",
+	"Message.AiNotSupportedPrompt": "Der KI-Abgleich benötigt eine Version von ONNX Runtime für diese Plattform. ({0})\n\nKI-Abgleich ausschalten und ohne ihn scannen?",
 	"Message.AiDownloadPreparing": "KI-Komponenten-Download wird vorbereitet...",
 	"Message.AiDownloadProgress": "Lade {0} herunter: {1} / {2}",
 	"Message.AiDownloadDone": "Die KI-Komponenten sind bereit.\n\nInstalliert nach: {0}",

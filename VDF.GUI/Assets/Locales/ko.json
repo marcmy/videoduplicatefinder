@@ -773,7 +773,7 @@
 	"Settings.AiComponents.Missing": "다운로드되지 않음",
 	"Settings.AiComponents.Unsupported": "이 플랫폼에서는 사용할 수 없음",
 	"Message.AiComponentsMissingPrompt": "AI 매칭이 켜져 있지만 구성 요소(ONNX Runtime + 모델, ~35 MB)가 없거나 오래되었습니다. 지금 다운로드할까요?",
-	"Message.AiNotSupportedPrompt": "AI 매칭에는 이 플랫폼의 ONNX Runtime 빌드가 필요합니다.\n\nAI 매칭을 끄고 스캔할까요?",
+	"Message.AiNotSupportedPrompt": "AI 매칭에는 이 플랫폼의 ONNX Runtime 빌드가 필요합니다. ({0})\n\nAI 매칭을 끄고 스캔할까요?",
 	"Message.AiDownloadPreparing": "AI 구성 요소 다운로드 준비 중...",
 	"Message.AiDownloadProgress": "{0} 다운로드 중: {1} / {2}",
 	"Message.AiDownloadDone": "AI 구성 요소가 준비되었습니다.\n\n설치 위치: {0}",

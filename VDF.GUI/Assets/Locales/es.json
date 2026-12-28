@@ -773,7 +773,7 @@
 	"Settings.AiComponents.Missing": "No descargado",
 	"Settings.AiComponents.Unsupported": "No disponible en esta plataforma",
 	"Message.AiComponentsMissingPrompt": "La coincidencia por IA está activada, pero sus componentes (ONNX Runtime + modelo, ~35 MB) faltan o están desactualizados. ¿Descargarlos ahora?",
-	"Message.AiNotSupportedPrompt": "La coincidencia por IA requiere una versión de ONNX Runtime para esta plataforma.\n\n¿Desactivar la coincidencia por IA y escanear sin ella?",
+	"Message.AiNotSupportedPrompt": "La coincidencia por IA requiere una versión de ONNX Runtime para esta plataforma. ({0})\n\n¿Desactivar la coincidencia por IA y escanear sin ella?",
 	"Message.AiDownloadPreparing": "Preparando la descarga de componentes de IA...",
 	"Message.AiDownloadProgress": "Descargando {0}: {1} / {2}",
 	"Message.AiDownloadDone": "Los componentes de IA están listos.\n\nInstalados en: {0}",
