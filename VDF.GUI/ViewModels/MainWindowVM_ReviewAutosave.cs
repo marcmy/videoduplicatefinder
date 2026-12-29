@@ -69,7 +69,7 @@ namespace VDF.GUI.ViewModels {
 				bool listOnly = ShowThumbnailRetrievalProgressBar || IsFullBackupCurrent(target, pack);
 				await Task.Run(() => {
 					if (listOnly)
-						WriteReviewProgress(ReviewProgressFile, envelope);
+						WriteReviewProgress(target + ".progress", envelope);
 					else
 						WriteFullBackup(target, envelope, pack);
 				});
@@ -104,9 +104,9 @@ namespace VDF.GUI.ViewModels {
 		}
 
 		static void WriteReviewProgress(string file, ScanResultsEnvelope envelope) {
-			string tmp = file + ".tmp";
+			string tmp = file + "." + Guid.NewGuid().ToString("N") + ".tmp";
 			try {
-				using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None, 128 * 1024)) {
+				using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 128 * 1024)) {
 					JsonSerializer.Serialize(fs, envelope, GuiJsonFieldsContext.Default.ScanResultsEnvelope);
 					fs.Flush(flushToDisk: true); // before it replaces the last good one
 				}

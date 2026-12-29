@@ -14,15 +14,20 @@
 // */
 //
 
-
 namespace VDF.TestSupport;
 
-/// <summary>Paths of files that need not exist, spelled the way the OS running the tests spells them.</summary>
 public static class TestPaths {
 	/// <summary>
-	/// <c>D:\Videos\a.mp4</c> unchanged on Windows, <c>/D/Videos/a.mp4</c> elsewhere: there a
-	/// Windows path is not rooted and its backslashes separate nothing, so all of it is one file name.
+	/// A Windows-style test path (<c>D:\media\clip.mp4</c>) in the running OS's own form.
+	/// Unchanged on Windows; elsewhere the drive becomes a top-level folder
+	/// (<c>/D/media/clip.mp4</c>), so the path stays rooted and <see cref="Path"/>
+	/// splits it into folder and file name as it does on Windows.
 	/// </summary>
-	public static string Local(string windowsPath) =>
-		OperatingSystem.IsWindows() ? windowsPath : "/" + windowsPath.Replace(":", "").Replace('\\', '/');
+	public static string Native(string windowsPath) {
+		if (OperatingSystem.IsWindows() || windowsPath.Length < 2 || windowsPath[1] != ':' || !char.IsAsciiLetter(windowsPath[0]))
+			return windowsPath;
+		return "/" + windowsPath[0] + windowsPath[2..].Replace('\\', '/');
+	}
+
+	public static string Local(string windowsPath) => Native(windowsPath);
 }

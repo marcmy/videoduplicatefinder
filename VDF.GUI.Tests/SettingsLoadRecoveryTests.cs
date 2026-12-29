@@ -25,6 +25,7 @@ namespace VDF.GUI.Tests;
 // the user found and deleted Settings.json by hand (issue #830, reported as "cannot
 // launch after switching language": the language switch is simply what rewrote the file).
 // Startup must survive any settings-file content.
+[Collection(SettingsFileInstanceCollection.Name)]
 public class SettingsLoadRecoveryTests : IDisposable {
 	readonly string dir = Directory.CreateTempSubdirectory("vdf-settings-tests-").FullName;
 
@@ -38,6 +39,19 @@ public class SettingsLoadRecoveryTests : IDisposable {
 		string path = Path.Combine(dir, name);
 		File.WriteAllText(path, content);
 		return path;
+	}
+
+	[Fact]
+	public void SaveSettings_WritesHumanReadableIndentedJson() {
+		string path = Path.Combine(dir, "pretty.json");
+		_ = SettingsFile.Instance;
+
+		SettingsFile.SaveSettings(path);
+
+		string json = File.ReadAllText(path);
+		Assert.Contains("\n  \"", json);
+		using JsonDocument document = JsonDocument.Parse(json);
+		Assert.Equal(JsonValueKind.Object, document.RootElement.ValueKind);
 	}
 
 	[Fact]

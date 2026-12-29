@@ -13,7 +13,7 @@
 //     along with VideoDuplicateFinder.  If not, see <http://www.gnu.org/licenses/>.
 // */
 //
-// Intel Macs have no ONNX Runtime any more, so AI matching cannot be set up there. A scan with an
+// unsupported platforms have no ONNX Runtime any more, so AI matching cannot be set up there. A scan with an
 // AI option on (the AI scan and Deep clean profiles switch them on) offers a scan without AI
 // instead of a download that cannot work.
 
@@ -46,17 +46,20 @@ public class AiNotSupportedTests {
 	[Theory]
 	[InlineData(MessageBoxButtons.Yes, true)]
 	[InlineData(MessageBoxButtons.No, false)]
-	public Task IntelMac_ScanWithAi_OffersOneWithout(MessageBoxButtons answer, bool starts) => HeadlessUi.Run(async () => {
+	public Task UnsupportedPlatform_ScanWithAi_OffersOneWithout(MessageBoxButtons answer, bool starts) => HeadlessUi.Run(async () => {
+		// Materialize the shell before overriding settings. Its first-use initialization
+		// can reload defaults, so the test must work both alone and in the full suite.
+		HeadlessUi.Shell();
 		var settings = SettingsFile.Instance;
 		bool matching = settings.UseAiMatching, partial = settings.EnableAiPartialDetection;
-		AiComponents.TestPlatform.Value = "osx-x64";
+		AiComponents.TestPlatform.Value = "linux-riscv64";
 		try {
 			settings.UseAiMatching = settings.EnableAiPartialDetection = true;
 
 			var (start, text) = await Prepare(answer);
 
 			Assert.Equal(starts, start);
-			Assert.Contains("Intel", text);
+			Assert.Contains("linux-riscv64", text);
 			Assert.Equal(!starts, settings.UseAiMatching);
 			Assert.Equal(!starts, settings.EnableAiPartialDetection);
 		}
@@ -68,10 +71,13 @@ public class AiNotSupportedTests {
 	});
 
 	[Fact]
-	public Task IntelMac_ScanWithoutAi_StartsWithoutAsking() => HeadlessUi.Run(async () => {
+	public Task UnsupportedPlatform_ScanWithoutAi_StartsWithoutAsking() => HeadlessUi.Run(async () => {
+		// Materialize the shell before overriding settings. Its first-use initialization
+		// can reload defaults, so the test must work both alone and in the full suite.
+		HeadlessUi.Shell();
 		var settings = SettingsFile.Instance;
 		bool matching = settings.UseAiMatching, partial = settings.EnableAiPartialDetection;
-		AiComponents.TestPlatform.Value = "osx-x64";
+		AiComponents.TestPlatform.Value = "linux-riscv64";
 		try {
 			settings.UseAiMatching = settings.EnableAiPartialDetection = false;
 			Assert.True(await HeadlessUi.Shell().ViewModel.PrepareAiForScanAsync());

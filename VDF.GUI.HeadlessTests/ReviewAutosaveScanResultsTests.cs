@@ -187,6 +187,20 @@ public class ReviewAutosaveScanResultsTests {
 		Assert.Equal([true, false, false, false], (await NextStart()).Duplicates.Select(d => d.Checked));
 	}));
 
+	[Fact]
+	public Task OverlappingViewModelExports_KeepTheLatestCompleteBackup() => HeadlessUi.Run(() => InOwnFolder(async dir => {
+		var first = Reviewing(out _);
+		var second = Reviewing(out _);
+		first.Duplicates[0].Checked = true;
+		second.Duplicates[1].Checked = true;
+		string backup = first.BackupScanResultsFile;
+		Assert.Equal(backup, second.BackupScanResultsFile);
+		// Different view models used to compete for exactly the same .tmp file.
+		await WithoutQuestions(Task.WhenAll(first.ExportScanResults(backup), second.ExportScanResults(backup)));
+		Assert.Equal([false, true, false, false], (await NextStart()).Duplicates.Select(d => d.Checked));
+		Assert.Empty(Directory.EnumerateFiles(dir, "*.tmp"));
+	}));
+
 	/// <summary>The reporter's drive had vanished half an hour before VDF crashed, and nothing said so.</summary>
 	[Fact]
 	public Task AFailingSave_IsReportedOnce_AndRecovers() => HeadlessUi.Run(() => InOwnFolder(async dir => {
