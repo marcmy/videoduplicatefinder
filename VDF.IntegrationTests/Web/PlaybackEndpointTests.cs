@@ -194,6 +194,29 @@ public sealed class PlaybackEndpointTests : IDisposable {
 	}
 
 	[SkippableFact]
+	public void NativeExactLeadIn_ClampedZero_RequiresFreshDecoder() {
+		SkipWithoutFfmpeg();
+		Skip.If(!_fixture.NativeBindingAvailable, "FFmpeg native libraries not available");
+		string video = Make("native-reuse.mp4"), recording = Path.Combine(_folder, "native-reuse.ts");
+		Run(FfmpegEngine.FFmpegPath, "-v", "error", "-y", "-i", video, "-map", "0:v", "-c", "copy", recording);
+		TimeSpan leadIn = FFToolsUtils.SeekLeadIn(recording);
+		TimeSpan later = TimeSpan.FromSeconds(3.4), earlier = TimeSpan.FromSeconds(0.6);
+		Assert.True(leadIn > later);
+
+		using (var decoder = new VideoStreamDecoder(recording)) {
+			Assert.True(decoder.TryDecodeFrame(out var frame, later, out _, leadIn));
+			Assert.InRange(MediaSeconds(decoder, frame), 3.399, 3.401);
+			// A lead-in clamped to the beginning cannot simply continue consuming
+			// this decoder's input: that would silently return a later frame.
+			Assert.False(decoder.TryDecodeFrame(out _, earlier, out _, leadIn));
+		}
+		using (var decoder = new VideoStreamDecoder(recording)) {
+			Assert.True(decoder.TryDecodeFrame(out var frame, earlier, out _, leadIn));
+			Assert.InRange(MediaSeconds(decoder, frame), 0.599, 0.601);
+		}
+	}
+
+	[SkippableFact]
 	public void NativeSingleAndBatchTargets_AreRelativeToContainerStart_NotVideoStart() {
 		SkipWithoutFfmpeg();
 		Skip.If(!_fixture.NativeBindingAvailable, "FFmpeg native libraries not available");

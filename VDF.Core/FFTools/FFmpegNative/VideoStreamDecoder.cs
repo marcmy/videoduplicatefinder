@@ -52,6 +52,8 @@ namespace VDF.Core.FFTools.FFmpegNative {
 		private long _deadlineTicks;
 		static int s_openSoftwareDecoders;
 		bool _sharesCores;
+		// A zero-offset exact lead-in is valid only before any decoding or seeking.
+		bool _positionedDecoder;
 
 		public VideoStreamDecoder(string url, AVHWDeviceType HWDeviceType = AVHWDeviceType.AV_HWDEVICE_TYPE_NONE, int timeoutMs = 15_000, int positionTimeoutMs = 60_000) {
 			_pFormatContext = ffmpeg.avformat_alloc_context();
@@ -220,6 +222,7 @@ namespace VDF.Core.FFTools.FFmpegNative {
 		/// timestamp (pts, else dts) and byte position identify the keyframe without decoding it.
 		/// </summary>
 		internal bool TrySeekKeyframePacket(long targetPts, out long packetPts, out long packetDts, out long packetPos) {
+			_positionedDecoder = true;
 			DiscardPendingKeyframe();
 			packetPts = packetDts = ffmpeg.AV_NOPTS_VALUE;
 			packetPos = -1;
@@ -506,6 +509,7 @@ namespace VDF.Core.FFTools.FFmpegNative {
 			return TryDecodeFrame(out frame, position, out _);
 		}
 
+		/// <summary>For an exact lead-in reaching the beginning, use a fresh decoder; otherwise returns false.</summary>
 		internal bool TryDecodeFrame(out AVFrame frame, TimeSpan position, out DecodedFrameTiming timing, TimeSpan leadIn = default) {
 			return TryDecodeFrame(out frame, position, out timing, FrameTransferMode.TransferHardwareFrame, leadIn);
 		}
@@ -540,6 +544,15 @@ namespace VDF.Core.FFTools.FFmpegNative {
 				? (position > leadIn ? position - leadIn : TimeSpan.Zero)
 				: position;
 			long seekOffset = ToStreamPts(seekPosition);
+			// A reused decoder is not at the beginning. Refuse a clamped exact
+			// lead-in instead of returning a later frame; seeking to the first TS
+			// timestamp may itself overshoot. A fresh preview decoder can read from
+			// the beginning, as all exact thumbnail callers currently do.
+			if (leadIn > TimeSpan.Zero && seekOffset <= 0 && _positionedDecoder) {
+				frame = default;
+				return false;
+			}
+			_positionedDecoder = true;
 			if (seekOffset > 0)
 				SeekTo(startPts + seekOffset, out seekMs);
 
@@ -705,6 +718,7 @@ namespace VDF.Core.FFTools.FFmpegNative {
 			if (sortedPositions.Count == 0)
 				return true;
 
+			_positionedDecoder = true;
 			ffmpeg.av_frame_unref(_pFrame);
 			ffmpeg.av_frame_unref(_pReceivedFrame);
 
