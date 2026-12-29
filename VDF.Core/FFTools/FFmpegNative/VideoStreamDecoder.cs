@@ -348,6 +348,15 @@ namespace VDF.Core.FFTools.FFmpegNative {
 			return Convert.ToInt64(position.TotalSeconds * ptsPerSecond);
 		}
 
+		// Public decode positions are relative to the file's timeline, like ffmpeg -ss.
+		// The demuxer seeks and decoded PTS are absolute in the selected stream's time base.
+		// A video stream may start after an audio stream, so prefer the container's
+		// start (microseconds), falling back to the stream's start when it is unknown.
+		long MediaStartPts => _pFormatContext->start_time == ffmpeg.AV_NOPTS_VALUE
+			? StreamStartPts
+			: ffmpeg.av_rescale_q(_pFormatContext->start_time,
+				new AVRational { num = 1, den = ffmpeg.AV_TIME_BASE }, StreamTimeBase);
+
 		static long GetFrameTimestamp(AVFrame* frame) {
 			return frame->best_effort_timestamp != ffmpeg.AV_NOPTS_VALUE
 				? frame->best_effort_timestamp
@@ -497,15 +506,15 @@ namespace VDF.Core.FFTools.FFmpegNative {
 			return TryDecodeFrame(out frame, position, out _);
 		}
 
-		internal bool TryDecodeFrame(out AVFrame frame, TimeSpan position, out DecodedFrameTiming timing) {
-			return TryDecodeFrame(out frame, position, out timing, FrameTransferMode.TransferHardwareFrame);
+		internal bool TryDecodeFrame(out AVFrame frame, TimeSpan position, out DecodedFrameTiming timing, TimeSpan leadIn = default) {
+			return TryDecodeFrame(out frame, position, out timing, FrameTransferMode.TransferHardwareFrame, leadIn);
 		}
 
-		internal bool TryDecodeFrame(out AVFrame frame, TimeSpan position, out DecodedFrameTiming timing, FrameTransferMode transferMode) {
+		internal bool TryDecodeFrame(out AVFrame frame, TimeSpan position, out DecodedFrameTiming timing, FrameTransferMode transferMode, TimeSpan leadIn = default) {
 			_positionDeadlineTicks = Stopwatch.GetTimestamp() + _positionTimeoutTicks;
 			ResetTimeout();
 			try {
-				return TryDecodeFrameAtPosition(out frame, position, out timing, transferMode);
+				return TryDecodeFrameAtPosition(out frame, position, out timing, transferMode, leadIn);
 			}
 			finally {
 				ffmpeg.av_packet_unref(_pPacket);
@@ -514,17 +523,25 @@ namespace VDF.Core.FFTools.FFmpegNative {
 			}
 		}
 
-		bool TryDecodeFrameAtPosition(out AVFrame frame, TimeSpan position, out DecodedFrameTiming timing, FrameTransferMode transferMode) {
+		bool TryDecodeFrameAtPosition(out AVFrame frame, TimeSpan position, out DecodedFrameTiming timing, FrameTransferMode transferMode, TimeSpan leadIn) {
 			ffmpeg.av_frame_unref(_pFrame);
 			ffmpeg.av_frame_unref(_pReceivedFrame);
 			timing = new DecodedFrameTiming(0, 0, 0, 0);
 
-			long targetPts = ToStreamPts(position);
+			long startPts = MediaStartPts;
+			long targetPts = startPts + ToStreamPts(position);
 			long seekMs = 0;
-			// Seeking to zero can overshoot the sole packet in single-frame image
-			// demuxers. Decode forward from the start for position zero instead.
-			if (targetPts > 0)
-				SeekTo(targetPts, out seekMs);
+			// For an exact preview of an unindexed recording, seek earlier than the
+			// desired frame but still decode to its absolute target PTS.
+			// A zero relative seek (including lead-in to the start on a fresh preview
+			// decoder) must read from the beginning: seeking can overshoot the first
+			// packet in still-image and unindexed video demuxers.
+			TimeSpan seekPosition = leadIn > TimeSpan.Zero
+				? (position > leadIn ? position - leadIn : TimeSpan.Zero)
+				: position;
+			long seekOffset = ToStreamPts(seekPosition);
+			if (seekOffset > 0)
+				SeekTo(startPts + seekOffset, out seekMs);
 
 			// Decode forward from keyframe until we reach the target PTS.
 			// Cap iterations to prevent infinite loops on corrupt files.
@@ -691,9 +708,10 @@ namespace VDF.Core.FFTools.FFmpegNative {
 			ffmpeg.av_frame_unref(_pFrame);
 			ffmpeg.av_frame_unref(_pReceivedFrame);
 
+			long startPts = MediaStartPts;
 			long[] targetPts = new long[sortedPositions.Count];
 			for (int i = 0; i < sortedPositions.Count; i++)
-				targetPts[i] = ToStreamPts(sortedPositions[i]);
+				targetPts[i] = startPts + ToStreamPts(sortedPositions[i]);
 
 			SeekTo(targetPts[0], out seekMs);
 

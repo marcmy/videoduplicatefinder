@@ -941,7 +941,7 @@ namespace VDF.Core.FFTools {
 
 					Size sourceSize = vsd.FrameSize;
 					phaseSw.Restart();
-					if (!vsd.TryDecodeFrame(out var srcFrame, settings.Position, out DecodedFrameTiming frameTiming))
+					if (!vsd.TryDecodeFrame(out var srcFrame, settings.Position, out DecodedFrameTiming frameTiming, settings.LeadIn))
 						throw new FrameNotReachedException($"TryDecodeFrame failed at pos={settings.Position} for '{settings.File}'. size={sourceSize.Width}x{sourceSize.Height}");
 					seekMs = frameTiming.SeekMs;
 					decodeMs = frameTiming.DecodeMs;
@@ -1873,7 +1873,7 @@ namespace VDF.Core.FFTools {
 		public bool SoftwareDecodeOnly;
 		/// <summary>Produce a raw 224x224 RGB24 AI embedding frame.</summary>
 		public bool Rgb224;
-		/// <summary>Start reading this much before <see cref="Position"/> for process seeks in unindexed containers.</summary>
+		/// <summary>Start reading this much before <see cref="Position"/> for exact seeks in unindexed containers.</summary>
 		public TimeSpan LeadIn;
 	}
 }
