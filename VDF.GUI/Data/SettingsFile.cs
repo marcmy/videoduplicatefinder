@@ -184,6 +184,12 @@ namespace VDF.GUI.Data {
 				? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
 				: new Dictionary<string, string>(value, StringComparer.OrdinalIgnoreCase);
 		} = new(StringComparer.OrdinalIgnoreCase);
+
+		/// <summary>
+		/// The map is edited in place (Settings -> Processing -> Drive types), which raises no
+		/// change of its own; this lets the debounced save see it.
+		/// </summary>
+		internal void NotifyDriveTypeOverridesChanged() => this.RaisePropertyChanged(nameof(DriveTypeOverrides));
 		/// <summary>The Setup screen's "New here?" hint strip, dismissible once.</summary>
 		[JsonPropertyName("WelcomeStripDismissed")]
 		public bool WelcomeStripDismissed {
@@ -247,6 +253,13 @@ namespace VDF.GUI.Data {
 			get;
 			set => this.RaiseAndSetIfChanged(ref field, value);
 		}
+		// Copy diagnostics / Export log replace file names and paths with tokens (LogRedactor).
+		// On by default: the point of both is sharing. log.txt itself is never redacted.
+		[JsonPropertyName("RedactSharedDiagnostics")]
+		public bool RedactSharedDiagnostics {
+			get;
+			set => this.RaiseAndSetIfChanged(ref field, value);
+		} = true;
 		[JsonPropertyName("AlwaysRetryFailedSampling")]
 		public bool AlwaysRetryFailedSampling {
 			get;
@@ -406,10 +419,20 @@ namespace VDF.GUI.Data {
 			get;
 			set => this.RaiseAndSetIfChanged(ref field, Math.Max(0, value));
 		} = 5;
+		/// <summary>
+		/// Stop finishes a scan with the results found so far instead of discarding them
+		/// (mapped onto Core's Settings.KeepPartialResultsOnStop). On by default: stopping
+		/// and then starting a new scan still replaces the partial results.
+		/// </summary>
+		[JsonPropertyName("ShowPartialResultsOnStop")]
+		public bool ShowPartialResultsOnStop {
+			get;
+			set => this.RaiseAndSetIfChanged(ref field, value);
+		} = true;
 
 		public static void SaveSettings(string? path = null) {
 			path = ResolveSettingsPath(path);
-			File.WriteAllText(path, JsonSerializer.Serialize(instance, GuiJsonContext.Default.SettingsFile));
+			File.WriteAllText(path, JsonSerializer.Serialize(instance, GuiJsonPrettyContext.Default.SettingsFile));
 		}
 
 		[JsonPropertyName("UseMica")]

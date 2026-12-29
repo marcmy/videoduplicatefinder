@@ -33,7 +33,7 @@
             CornerRadius="8">
             <ScrollViewer Height="280" VerticalScrollBarVisibility="Auto">
                 <SelectableTextBlock Classes="code"
-                    FontFamily="Consolas, Menlo, monospace"
+                    FontFamily="Consolas, Menlo, DejaVu Sans Mono, Liberation Mono, monospace"
                     FontSize="12"
                     LineHeight="18"
                     Text="{Binding AvailableProperties}"
@@ -53,7 +53,7 @@
                 AutomationProperties.Name="{Binding Source={x:Static local:App.Lang}, Path=[ExpressionBuilder.ExpressionLabel]}"
                 x:Name="ExpressionHistoryInput"
                 Grid.Column="1"
-                FontFamily="Consolas, Menlo, monospace"
+                FontFamily="Consolas, Menlo, DejaVu Sans Mono, Liberation Mono, monospace"
                 ItemsSource="{Binding ExpressionHistory}"
                 Text="{Binding ExpressionText, Mode=TwoWay}" />
         </Grid>

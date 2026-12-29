@@ -375,10 +375,13 @@ public class FileUtilsTests {
 			}
 			using var cts = new CancellationTokenSource();
 			using var started = new ManualResetEventSlim();
-			Task<List<FileInfo>> walk = Task.Run(() => {
+			// A dedicated caller avoids starving the test at the start signal when other
+			// xUnit collections occupy the thread pool. The directory workers still use
+			// their normal parallel implementation and the original cancellation timeout.
+			Task<List<FileInfo>> walk = Task.Factory.StartNew(() => {
 				started.Set();
 				return FileUtils.GetFilesRecursive(dir, false, false, true, false, new List<string>(), cts.Token, maxParallelFolders: 8);
-			});
+			}, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 			// The walk reports nothing while running, so the cancel can only be timed from its start.
 			// Whether it lands mid-walk depends on the filesystem's speed, so only the return is checked.
 			Assert.True(started.Wait(TimeSpan.FromSeconds(10)));

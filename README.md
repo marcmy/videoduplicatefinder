@@ -64,7 +64,7 @@ CLI: `--ai-matching`, `--ai-percent`, `--ai-partial`, `--ai-partial-hit-percent`
 - On first use VDF downloads two components (**~35 MB** once): the [ONNX Runtime](https://github.com/microsoft/onnxruntime) library, taken unchanged from Microsoft's signed package, and the embedding model. Both are checked against a SHA256 that is fixed in VDF. They are stored next to the scan database. The GUI asks before downloading; CLI/Web/Docker download automatically when an AI option is enabled.
 - **Everything runs locally on your CPU.** No cloud services, no accounts, nothing is uploaded — the model analyzes your frames on your machine, full stop.
 - Cost: roughly 50 ms per file during hashing; embeddings are cached in the scan database (~2 KB per file), so rescans stay fast. Visual partial detection keeps its keyframe cache in a separate `DenseEmbeddings.db` sidecar (~25 KB per video) that cleans itself up. Comparing the footage takes a few seconds per candidate pair; the outcome is kept in `AiPartialVerifyCache.bin`, which is safe to delete.
-- Supported on Windows, Linux x64/ARM64 and macOS on Apple Silicon. On Macs with an Intel chip VDF works without AI matching, because ONNX Runtime no longer supports them.
+- Supported on Windows, Linux and macOS on x64 and ARM64. This fork retains a compatible pinned ONNX Runtime for DirectML and Intel Macs.
 
 ---
 

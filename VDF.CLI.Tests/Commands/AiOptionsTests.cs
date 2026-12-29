@@ -69,16 +69,16 @@ public class AiOptionsTests {
 	}
 
 	[Theory]
-	[InlineData("osx-x64", true, true)]
-	[InlineData("osx-x64", false, false)]
+	[InlineData("linux-riscv64", true, true)]
+	[InlineData("linux-riscv64", false, false)]
 	[InlineData("osx-arm64", true, false)]
-	public void AiOptionOnAnIntelMac_IsAnErrorBeforeTheScan(string platform, bool ai, bool expectProblem) {
+	public void AiOptionOnAnUnsupportedPlatform_IsAnErrorBeforeTheScan(string platform, bool ai, bool expectProblem) {
 		VDF.Core.AI.AiComponents.TestPlatform.Value = platform;
 
 		string? problem = VDF.CLI.Commands.ScanRunner.AiProblem(new VDF.Core.Settings { UseAiMatching = ai });
 
 		Assert.Equal(expectProblem, problem != null);
 		if (expectProblem)
-			Assert.Contains("Intel", problem);
+			Assert.Contains("linux-riscv64", problem);
 	}
 }
