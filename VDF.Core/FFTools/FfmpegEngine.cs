@@ -941,7 +941,7 @@ namespace VDF.Core.FFTools {
 
 					Size sourceSize = vsd.FrameSize;
 					phaseSw.Restart();
-					if (!vsd.TryDecodeFrame(out var srcFrame, settings.Position, out DecodedFrameTiming frameTiming))
+					if (!vsd.TryDecodeFrame(out var srcFrame, settings.Position, out DecodedFrameTiming frameTiming, settings.LeadIn))
 						throw new FrameNotReachedException($"TryDecodeFrame failed at pos={settings.Position} for '{settings.File}'. size={sourceSize.Width}x{sourceSize.Height}");
 					seekMs = frameTiming.SeekMs;
 					decodeMs = frameTiming.DecodeMs;
@@ -1090,9 +1090,16 @@ namespace VDF.Core.FFTools {
 			// Skip input seeking for still images: some JPEGs otherwise reach EOF before
 			// a frame enters the filter graph, producing an empty successful output (#801).
 			if (!FileUtils.IsImageFile(settings.File)) {
-				psi.ArgumentList.Add("-ss"); psi.ArgumentList.Add(settings.Position.ToString(null, CultureInfo.InvariantCulture));
+				TimeSpan leadIn = settings.LeadIn < settings.Position ? settings.LeadIn : settings.Position;
+				psi.ArgumentList.Add("-ss"); psi.ArgumentList.Add((settings.Position - leadIn).ToString(null, CultureInfo.InvariantCulture));
+				psi.ArgumentList.Add("-i"); psi.ArgumentList.Add(FFToolsUtils.LongPathFix(settings.File));
+				if (leadIn > TimeSpan.Zero) {
+					psi.ArgumentList.Add("-ss"); psi.ArgumentList.Add(leadIn.ToString(null, CultureInfo.InvariantCulture));
+				}
 			}
-			psi.ArgumentList.Add("-i"); psi.ArgumentList.Add(FFToolsUtils.LongPathFix(settings.File));
+			else {
+				psi.ArgumentList.Add("-i"); psi.ArgumentList.Add(FFToolsUtils.LongPathFix(settings.File));
+			}
 
 			string? userVfFilter = null;
 			var remainingCustomArgs = new List<string>();
@@ -1866,5 +1873,7 @@ namespace VDF.Core.FFTools {
 		public bool SoftwareDecodeOnly;
 		/// <summary>Produce a raw 224x224 RGB24 AI embedding frame.</summary>
 		public bool Rgb224;
+		/// <summary>Start reading this much before <see cref="Position"/> for exact seeks in unindexed containers.</summary>
+		public TimeSpan LeadIn;
 	}
 }
