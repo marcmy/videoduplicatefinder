@@ -34,14 +34,18 @@ namespace VDF.GUI.HeadlessTests;
 
 /// <summary>AppBuilder source for the headless session: the real <see cref="App"/>, no window system.</summary>
 public static class HeadlessEntryPoint {
-	public static AppBuilder BuildAvaloniaApp() =>
-		AppBuilder.Configure<App>()
+	public static AppBuilder BuildAvaloniaApp() {
+		// Keep the application's glyph fallback list and the bundled test default in
+		// one options instance: a second With(FontManagerOptions) replaces the first.
+		var fonts = Program.FontOptions;
+		fonts.DefaultFamilyName = "fonts:Inter#Inter";
+		return AppBuilder.Configure<App>()
 			.WithInterFont()
-			.With(new Avalonia.Media.FontManagerOptions { DefaultFamilyName = "fonts:Inter#Inter" })
 			.UseSkia()
-			.With(Program.FontOptions)
+			.With(fonts)
 			.UseHeadless(new AvaloniaHeadlessPlatformOptions { UseHeadlessDrawing = false })
 			.UseReactiveUI(_ => { });
+	}
 }
 
 /// <summary>

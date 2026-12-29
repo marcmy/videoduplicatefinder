@@ -134,7 +134,7 @@ namespace VDF.Core.FFTools {
 			psi.ArgumentList.Add("-loglevel");
 			psi.ArgumentList.Add("error");
 			psi.ArgumentList.Add("-nostdin");
-			if (HardwareAccelerationMode != FFHardwareAccelerationMode.none && !softwareDecodeOnly) {
+			if (ShouldUseHwaccelArgument(softwareDecodeOnly)) {
 				psi.ArgumentList.Add("-hwaccel");
 				psi.ArgumentList.Add(HardwareAccelerationMode.ToString());
 			}

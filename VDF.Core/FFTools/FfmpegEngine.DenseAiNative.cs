@@ -146,7 +146,7 @@ namespace VDF.Core.FFTools {
 			try {
 				using IDisposable? d3d11Lease = EnterD3D11GrayByteConcurrencyLimiter(hardwareDeviceType);
 				FfmpegLogCapture.Reset();
-				using var vsd = new VideoStreamDecoder(filePath, hardwareDeviceType);
+				using var vsd = OpenNativeDecoder(filePath, hardwareDeviceType);
 				if (!IsDenseNativeSeekableFormat(vsd.FormatName)) {
 					if (extendedLogging)
 						Logger.Instance.Info($"AI partial detection: '{filePath}' is a '{vsd.FormatName}' file, which has no index to seek keyframes by; using the full FFmpeg sweep.");
@@ -275,8 +275,8 @@ namespace VDF.Core.FFTools {
 
 				if (stats.Slots == 0)
 					return DenseNativeOutcome.Unavailable;
-				if (hardwareDeviceType != AVHWDeviceType.AV_HWDEVICE_TYPE_NONE && vsd.IsHardwareDecode)
-					RecordHardwareDecodeSuccessForCodec(codecName, familyKey);
+				if (hardwareDeviceType != AVHWDeviceType.AV_HWDEVICE_TYPE_NONE && vsd.DecodedOnGpu)
+					RecordNativeHardwareSuccessForCodec(codecName, familyKey);
 				return DenseNativeOutcome.Success;
 			}
 			catch (OperationCanceledException) {

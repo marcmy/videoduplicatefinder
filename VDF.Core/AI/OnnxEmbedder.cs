@@ -63,6 +63,8 @@ namespace VDF.Core.AI {
 
 		public OnnxEmbedder(string modelPath, AiInferenceDevice device) {
 			AiComponents.LoadRuntime();
+			// Disable runtime telemetry before creating either provider session.
+			OrtEnv.Instance().DisableTelemetryEvents();
 			session = CreateSession(modelPath, device, out bool usesGpu, out string description);
 			UsesGpu = usesGpu;
 			Description = description;

@@ -141,7 +141,7 @@ namespace VDF.CLI.Commands {
 		};
 
 		internal static readonly Option<bool> PartialClipRequireVisualMatch = new("--partial-clip-require-visual") {
-			Description = "Require an on-demand visual frame check on partial-clip matches to filter false positives from videos that share an audio track but differ visually. Default: true.",
+			Description = "Require an on-demand visual frame check on audio partial-clip matches to filter false positives from videos that share an audio track but differ visually. Default: true.",
 			DefaultValueFactory = _ => true
 		};
 
@@ -152,7 +152,7 @@ namespace VDF.CLI.Commands {
 		};
 
 		internal static readonly Option<bool> AiMatching = new("--ai-matching") {
-			Description = "Additional AI matching pass with neural image embeddings: finds cropped, mirrored or heavily edited copies the classic methods miss. Downloads the AI components (ONNX Runtime + model, ~100 MB) on first use."
+			Description = "Additional AI matching pass with neural image embeddings: finds cropped, mirrored or heavily edited copies the classic methods miss. Downloads the AI components (ONNX Runtime + model, ~35 MB) on first use. Requires a supported x64 or ARM64 platform."
 		};
 
 		internal static readonly Option<float> AiPercent = new("--ai-percent") {
@@ -166,7 +166,7 @@ namespace VDF.CLI.Commands {
 		};
 
 		internal static readonly Option<float> AiPartialHitPercent = new("--ai-partial-hit-percent") {
-			Description = "Per-frame hit threshold (70-99) for visual partial detection. Default: 89.",
+			Description = "Per-frame hit threshold (70-99) for visual partial detection. Positions with several hits are then confirmed on the footage itself; lower the threshold to find more heavily edited clips. Default: 89.",
 			DefaultValueFactory = _ => 89f,
 			CustomParser = r => ParseInvariantFloat(r, 89f)
 		};

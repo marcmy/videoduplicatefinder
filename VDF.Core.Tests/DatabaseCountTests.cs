@@ -25,7 +25,7 @@ namespace VDF.Core.Tests;
 // HashSet itself is not thread-safe, so serialize with the other DB-touching classes.
 [Collection("DatabaseUtils")]
 public class DatabaseCountTests : IDisposable {
-	readonly string root = TestPaths.Native(@"C:\vdf-count-" + Guid.NewGuid().ToString("N"));
+	readonly string root = TestPaths.Local(@"C:\vdf-count-") + Guid.NewGuid().ToString("N");
 	readonly List<FileEntry> added = new();
 
 	public void Dispose() {

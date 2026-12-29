@@ -39,6 +39,8 @@ namespace VDF.Core.FFTools {
 			}
 
 			bool skipRemainingAiProcessRetries = false;
+			bool nativeFailed = false, isRetry = IsRetry(videoFile, initiallyMissingGray.Count);
+			FfmpegErrorCategory nativeFailureCategory = FfmpegErrorCategory.Unknown;
 			if (ShouldUseNativeBinding) {
 				bool nativeSucceeded = TryExtractGrayAndAiNativeBatch(
 					videoFile,
@@ -46,9 +48,10 @@ namespace VDF.Core.FFTools {
 					maxSamplingDurationSeconds,
 					embeddingSink,
 					extendedLogging,
-					out FfmpegErrorCategory nativeFailureCategory,
+					out nativeFailureCategory,
 					out AVHWDeviceType nativeFailureHardwareDeviceType);
-				if (!nativeSucceeded &&
+				nativeFailed = !nativeSucceeded;
+				if (!nativeSucceeded && TrustsNativeCorruptVerdict(isRetry) &&
 					ShouldSkipProcessRetryForCorruptFile(
 						nativeFailureCategory,
 						nativeFailureHardwareDeviceType)) {
@@ -92,7 +95,7 @@ namespace VDF.Core.FFTools {
 						GetGrayAndRgb224CliBounded(
 							videoFile.Path,
 							TimeSpan.FromSeconds(position),
-							softwareDecodeOnly: false,
+							softwareDecodeOnly: nativeFailed,
 							extendedLogging);
 					if (combinedGray != null) {
 						videoFile.grayBytes[position] = combinedGray;
@@ -108,7 +111,7 @@ namespace VDF.Core.FFTools {
 							byte[]? rgbRetry = GetAiRgb224Cli(
 								videoFile.Path,
 								TimeSpan.FromSeconds(position),
-								softwareDecodeOnly: false,
+								softwareDecodeOnly: nativeFailed,
 								extendedLogging);
 							if (rgbRetry != null)
 								embeddingSink.SubmitFrame(videoFile, position, rgbRetry);
@@ -126,8 +129,12 @@ namespace VDF.Core.FFTools {
 						GrayScale = 1,
 						HardwareFamilyKey = hardwareFamilyKey,
 						HardwareCodecName = hardwareCodecName,
+						SoftwareDecodeOnly = nativeFailed,
+						ForceProcessDecode = nativeFailed,
 					}, extendedLogging);
 					if (gray == null) {
+						if (nativeFailed && nativeFailureCategory == FfmpegErrorCategory.CorruptOrTruncated)
+							System.Threading.Interlocked.Increment(ref _confirmedCorruptFiles);
 						videoFile.Flags.Set(EntryFlags.ThumbnailError);
 						return false;
 					}
@@ -140,7 +147,7 @@ namespace VDF.Core.FFTools {
 					byte[]? rgb = GetAiRgb224Cli(
 						videoFile.Path,
 						TimeSpan.FromSeconds(position),
-						softwareDecodeOnly: false,
+						softwareDecodeOnly: nativeFailed,
 						extendedLogging);
 					if (rgb != null)
 						embeddingSink.SubmitFrame(videoFile, position, rgb);
@@ -148,6 +155,9 @@ namespace VDF.Core.FFTools {
 
 				onSampleComplete?.Invoke(i + 1);
 			}
+
+			if (nativeFailed && initiallyMissingGray.Count > 0)
+				RecordNativeFailure(videoFile.Path, new InvalidOperationException("Native gray+AI batch failed; independent FFmpeg succeeded"), nativeFailureCategory, isRetry);
 
 			if (initiallyMissingGray.Count > 0 &&
 				initiallyMissingGray.All(position =>
@@ -159,6 +169,9 @@ namespace VDF.Core.FFTools {
 				return false;
 			}
 
+			// Only an actual successful gray retry clears the quarantine marker.
+			if (initiallyMissingGray.Count > 0)
+				videoFile.Flags.Set(EntryFlags.ThumbnailError, false);
 			return true;
 		}
 
@@ -223,7 +236,7 @@ namespace VDF.Core.FFTools {
 					EnterD3D11GrayByteConcurrencyLimiter(hardwareDeviceType);
 				FfmpegLogCapture.Reset();
 				using var vsd =
-					new VideoStreamDecoder(videoFile.Path, hardwareDeviceType);
+					OpenNativeDecoder(videoFile.Path, hardwareDeviceType);
 				ThrowIfTiledHeifRequiresProcess(vsd, videoFile.Path);
 				VideoFrameConverter? grayConverter = null;
 				VideoFrameConverter? rgbConverter = null;
@@ -449,8 +462,8 @@ namespace VDF.Core.FFTools {
 
 				if (hardwareDeviceType !=
 						AVHWDeviceType.AV_HWDEVICE_TYPE_NONE &&
-					vsd.IsHardwareDecode)
-					RecordHardwareDecodeSuccessForCodec(
+					vsd.DecodedOnGpu)
+					RecordNativeHardwareSuccessForCodec(
 						codecName,
 						familyKey);
 				RecordNativeSuccess();

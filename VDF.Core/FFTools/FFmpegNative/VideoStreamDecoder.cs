@@ -50,6 +50,8 @@ namespace VDF.Core.FFTools.FFmpegNative {
 		private readonly long _positionTimeoutTicks;
 		private long _positionDeadlineTicks = long.MaxValue;
 		private long _deadlineTicks;
+		static int s_openSoftwareDecoders;
+		bool _sharesCores;
 
 		public VideoStreamDecoder(string url, AVHWDeviceType HWDeviceType = AVHWDeviceType.AV_HWDEVICE_TYPE_NONE, int timeoutMs = 15_000, int positionTimeoutMs = 60_000) {
 			_pFormatContext = ffmpeg.avformat_alloc_context();
@@ -99,8 +101,18 @@ namespace VDF.Core.FFTools.FFmpegNative {
 			if (HWDeviceType != AVHWDeviceType.AV_HWDEVICE_TYPE_NONE &&
 				ShouldAllowHardwareProfileMismatch(_pCodecContext->codec_id, _pCodecContext->profile))
 				_pCodecContext->hwaccel_flags |= ffmpeg.AV_HWACCEL_FLAG_ALLOW_PROFILE_MISMATCH;
+			// Native software decoders share CPU cores rather than allocating all cores per file.
+			int threads = 1;
+			if (HWDeviceType == AVHWDeviceType.AV_HWDEVICE_TYPE_NONE && !Utils.FileUtils.IsImageFile(url)) {
+				_sharesCores = true;
+				threads = SoftwareDecodeThreads(Interlocked.Increment(ref s_openSoftwareDecoders), Environment.ProcessorCount);
+			}
+			_pCodecContext->thread_count = threads;
 			ResetTimeout();
-			ffmpeg.avcodec_open2(_pCodecContext, codec, null).ThrowExceptionIfError("avcodec_open2");
+			int openCodecRet = ffmpeg.avcodec_open2(_pCodecContext, codec, null);
+			if (openCodecRet < 0)
+				ReleaseCoreShare();
+			openCodecRet.ThrowExceptionIfError("avcodec_open2");
 
 			CodecName = ffmpeg.avcodec_get_name(codec->id);
 			AVCodecParameters* codecpar = _pFormatContext->streams[_streamIndex]->codecpar;
@@ -130,6 +142,25 @@ namespace VDF.Core.FFTools.FFmpegNative {
 		}
 
 		public string CodecName { get; }
+		/// <summary>
+		/// Decoding threads for a video opened as the <paramref name="openDecoders"/>th at the same
+		/// time. Every thread keeps frames of its own, so a full set per file took four times the
+		/// memory (6 GB for eight 4K files on 32 cores) and was no faster than sharing the cores.
+		/// More than 16 is what libavcodec itself never picks.
+		/// </summary>
+		internal static int SoftwareDecodeThreads(int openDecoders, int processorCount) =>
+			Math.Clamp((processorCount + openDecoders / 2) / Math.Max(1, openDecoders), 1, 16);
+
+		void ReleaseCoreShare() {
+			if (!_sharesCores)
+				return;
+			_sharesCores = false;
+			Interlocked.Decrement(ref s_openSoftwareDecoders);
+		}
+
+		/// <summary>Decoding threads libavcodec settled on when it opened the codec.</summary>
+		internal int ThreadCount => _pCodecContext->thread_count;
+
 		/// <summary>Stream profile as probed (an <c>AV_PROFILE_*</c> value, -99 when unknown).</summary>
 		internal int CodecProfile { get; }
 		public FrameOrientation StreamOrientation { get; }
@@ -143,6 +174,8 @@ namespace VDF.Core.FFTools.FFmpegNative {
 		public Size FrameSize { get; }
 		public AVPixelFormat PixelFormat { get; }
 		public bool IsHardwareDecode { get; }
+		/// <summary>True only after an actual hardware frame, including the fork's GPU scaler path.</summary>
+		public bool DecodedOnGpu { get; private set; }
 		/// <summary>The ID3D11Device this decoder decodes on (zero unless D3D11VA).</summary>
 		internal nint D3D11DevicePointer => _pCodecContext == null ? 0 : SharedHardwareDevice.GetD3D11Device(_pCodecContext->hw_device_ctx);
 
@@ -341,6 +374,7 @@ namespace VDF.Core.FFTools.FFmpegNative {
 			if (_pCodecContext->hw_device_ctx == null || !IsHardwarePixelFormat((AVPixelFormat)_pFrame->format))
 				return *_pFrame;
 
+			DecodedOnGpu = true;
 			ffmpeg.av_frame_unref(_pReceivedFrame);
 			var transferSw = Stopwatch.StartNew();
 			ResetTimeout();
@@ -429,6 +463,7 @@ namespace VDF.Core.FFTools.FFmpegNative {
 		}
 
 		public void ReleaseUnmanaged() {
+			ReleaseCoreShare();
 			// Null each field after freeing so a partially-constructed object's finalizer
 			// or a double-Dispose can't pass dangling pointers back to FFmpeg.
 			if (_pFrame != null) {
@@ -632,6 +667,7 @@ namespace VDF.Core.FFTools.FFmpegNative {
 			}
 
 			if (transferMode == FrameTransferMode.KeepHardwareFrame) {
+				DecodedOnGpu |= IsHardwareFrame(*_pFrame);
 				frame = *_pFrame;
 				timing = new DecodedFrameTiming(seekMs, decodeMs, 0, 0);
 				return true;
@@ -716,6 +752,7 @@ namespace VDF.Core.FFTools.FFmpegNative {
 					long transferMs;
 					int hardwareTransfers;
 					if (transferMode == FrameTransferMode.KeepHardwareFrame) {
+						DecodedOnGpu |= IsHardwareFrame(*_pFrame);
 						frame = *_pFrame;
 						transferMs = 0;
 						hardwareTransfers = 0;

@@ -22,61 +22,64 @@ using Microsoft.ML.OnnxRuntime;
 using VDF.Core.Utils;
 
 namespace VDF.Core.AI {
-	public enum AiComponentsState { Missing, RuntimeMissing, ModelMissing, Ready }
+	public enum AiComponentsState { Missing, RuntimeMissing, ModelMissing, Ready, Unsupported }
 
 	public readonly record struct AiDownloadProgress(string Step, long BytesDone, long? BytesTotal);
 
 	/// <summary>
-	/// Locates and downloads the two native components AI matching needs: the ONNX Runtime
-	/// library (per-RID archive from the official microsoft/onnxruntime GitHub release,
-	/// pinned version) and the DINOv2-small embedding model (SHA256-pinned). Nothing is
-	/// bundled with VDF releases — the FFmpeg pattern: opt-in download on first use into
-	/// <c>{StateFolder}/ai</c>. Under Native AOT the OnnxRuntime *Managed* wrapper is pure
-	/// P/Invoke; a DllImport resolver points its "onnxruntime" import at the downloaded
-	/// library, so no native lib has to sit next to the executable.
+	/// Locates and downloads the two components AI matching needs: the ONNX Runtime library
+	/// and the DINOv2-small embedding model. Nothing is bundled with VDF releases, the FFmpeg
+	/// pattern: opt-in download on first use into <c>{StateFolder}/ai</c>. Every file is pinned
+	/// by SHA256, so it does not matter which of its sources delivered it. Under Native AOT the
+	/// OnnxRuntime *Managed* wrapper is pure P/Invoke; a DllImport resolver points its
+	/// "onnxruntime" import at the downloaded library, so no native lib has to sit next to the
+	/// executable.
 	/// </summary>
-	public static class AiComponents {
-		/// <summary>
-		/// Pinned ONNX Runtime version. Must match the Microsoft.ML.OnnxRuntime.Managed
-		/// PackageReference. 1.23.2 is the newest release that still ships osx-x86_64
-		/// binaries (1.24+ dropped Intel macs, which VDF releases still target).
-		/// </summary>
-		/// <summary>CPU-only ONNX Runtime (GitHub release archives) used on Linux/macOS.</summary>
+	public static partial class AiComponents {
+		/// <summary>The CPU runtime and its matching Managed wrapper. Keep this C API version
+		/// aligned with the fork's DirectML runtime (1.32 managed cannot load 1.23 native).</summary>
 		public const string CpuRuntimeVersion = "1.23.2";
-		/// <summary>
-		/// ONNX Runtime with the DirectML execution provider, used on Windows so AI
-		/// inference runs on any D3D12 GPU instead of burning CPU (≈160 ms of CPU time per
-		/// frame on CPU vs ≈1 ms on DirectML). Published only as a NuGet package; it uses
-		/// the system DirectML.dll (1.15+, in-box on current Windows 11) and falls back to
-		/// the CPU provider when no usable GPU/DirectML is present. Same C API as 1.23.2.
-		/// </summary>
 		public const string DirectMLRuntimeVersion = "1.23.0";
 		internal const string ForceCpuRuntimeEnvVar = "VDF_AI_CPU_RUNTIME";
 
-		/// <summary>The ONNX Runtime version this platform installs.</summary>
 		public static string RuntimeVersion => UsesDirectMLRuntime ? DirectMLRuntimeVersion : CpuRuntimeVersion;
-
-		/// <summary>Runtime version plus its accelerator, for status text and diagnostics.</summary>
 		public static string RuntimeDescription => UsesDirectMLRuntime ? $"{DirectMLRuntimeVersion}, DirectML GPU" : $"{CpuRuntimeVersion}, CPU";
-
-		/// <summary>Content of the runtime.version marker for the runtime this platform installs.</summary>
-		internal static string RuntimeVersionMarker => UsesDirectMLRuntime ? $"{DirectMLRuntimeVersion}-directml" : CpuRuntimeVersion;
-
-		internal static bool UsesDirectMLRuntime =>
-			OperatingSystem.IsWindows()
-			&& RuntimeInformation.ProcessArchitecture is Architecture.X64 or Architecture.Arm64
-			&& !IsForceCpuRuntimeRequested();
-
+		// New marker intentionally invalidates previously installed, unverified downloads.
+		internal static string RuntimeVersionMarker => RuntimeVersion + (UsesDirectMLRuntime ? "-directml" : "") + "-verified1";
+		internal static bool UsesDirectMLRuntime => ShouldUseDirectML(Platform);
+		static bool ShouldUseDirectML(string platform) =>
+			platform is "win-x64" or "win-arm64" && !IsForceCpuRuntimeRequested();
 		static bool IsForceCpuRuntimeRequested() {
 			string? value = Environment.GetEnvironmentVariable(ForceCpuRuntimeEnvVar);
 			return value is "1" || string.Equals(value, "true", StringComparison.OrdinalIgnoreCase);
 		}
+
+		/// <summary>CPU archives pinned to SHA256 digests published on Microsoft's official v1.23.2 release.</summary>
+		internal sealed record RuntimePackage(string Library, string MicrosoftArchive, string Sha256);
+		internal static readonly IReadOnlyDictionary<string, RuntimePackage> RuntimePackages = new Dictionary<string, RuntimePackage> {
+			["win-x64"] = new("onnxruntime.dll", $"onnxruntime-win-x64-{CpuRuntimeVersion}.zip",
+				"0b38df9af21834e41e73d602d90db5cb06dbd1ca618948b8f1d66d607ac9f3cd"),
+			["win-arm64"] = new("onnxruntime.dll", $"onnxruntime-win-arm64-{CpuRuntimeVersion}.zip",
+				"1cfe88b6435df3b5fb0e9f6bd7d6f5df1e887b6174de7f6e2a47bab956f3f168"),
+			["linux-x64"] = new("libonnxruntime.so", $"onnxruntime-linux-x64-{CpuRuntimeVersion}.tgz",
+				"1fa4dcaef22f6f7d5cd81b28c2800414350c10116f5fdd46a2160082551c5f9b"),
+			["linux-arm64"] = new("libonnxruntime.so", $"onnxruntime-linux-aarch64-{CpuRuntimeVersion}.tgz",
+				"7c63c73560ed76b1fac6cff8204ffe34fe180e70d6582b5332ec094810241e5c"),
+			["osx-arm64"] = new("libonnxruntime.dylib", $"onnxruntime-osx-arm64-{CpuRuntimeVersion}.tgz",
+				"b4d513ab2b26f088c66891dbbc1408166708773d7cc4163de7bdca0e9bbb7856"),
+			["osx-x64"] = new("libonnxruntime.dylib", $"onnxruntime-osx-x86_64-{CpuRuntimeVersion}.tgz",
+				"d10359e16347b57d9959f7e80a225a5b4a66ed7d7e007274a15cae86836485a6"),
+		};
+
+		// Official Microsoft-authored and NuGet-repository-signed nupkg (dotnet nuget verify --all).
+		internal const string DirectMLSha256 = "a33ec2382b3c440bab74042a135733bb6e5085f293b908d3997688a58fe307e7";
+
 		public const string ModelFileName = "dinov2-small-int8.onnx";
 		/// <summary>SHA256 of the model file (Xenova/dinov2-small ONNX export, quantized, Apache-2.0).</summary>
 		public const string ModelSha256 = "3afdc8bc63b50558d6e5770f5b799bb82455c2311183a2de43803f343a29d917";
 		// Primary: mirrored release asset on the VDF repo (stable bytes, hash-pinned).
 		// Fallback: the upstream HuggingFace export the mirror was taken from.
-		const string ModelPrimaryUrl = "https://github.com/0x90d/videoduplicatefinder/releases/download/ai-models-v1/dinov2-small-int8.onnx";
+		const string MirrorUrl = "https://github.com/0x90d/videoduplicatefinder/releases/download/ai-models-v1/";
 		const string ModelFallbackUrl = "https://huggingface.co/Xenova/dinov2-small/resolve/main/onnx/model_quantized.onnx";
 		const string VersionMarkerFileName = "runtime.version";
 
@@ -97,6 +100,21 @@ namespace VDF.Core.AI {
 		/// </summary>
 		internal static readonly AsyncLocal<string?> TestAiFolder = new();
 
+		/// <summary>Test hook: stands in for the platform VDF runs on, e.g. "osx-x64".</summary>
+		internal static readonly AsyncLocal<string?> TestPlatform = new();
+
+		/// <summary>OS and architecture of this process, named as in <see cref="RuntimePackages"/>.</summary>
+		internal static string Platform => TestPlatform.Value ??
+			$"{(OperatingSystem.IsWindows() ? "win" : OperatingSystem.IsMacOS() ? "osx" : "linux")}-{RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant()}";
+
+		/// <summary>False where ONNX Runtime has no library, so AI matching cannot be set up at all.</summary>
+		public static bool IsSupported => RuntimePackages.ContainsKey(Platform);
+
+		/// <summary>Why <see cref="IsSupported"/> is false, for the frontends without translations.</summary>
+		public static string UnsupportedMessage =>
+			$"AI matching is not available on this system: there is no ONNX Runtime {RuntimeVersion} for {Platform}." +
+			" Turn AI matching off to scan without it.";
+
 		static bool resolverInstalled;
 		static readonly object resolverLock = new();
 
@@ -109,6 +127,7 @@ namespace VDF.Core.AI {
 		static readonly string[] VcRuntimeLibraries = { "VCRUNTIME140.dll", "VCRUNTIME140_1.dll", "MSVCP140.dll", "MSVCP140_1.dll" };
 
 		public static AiComponentsState GetState() {
+			if (!IsSupported) return AiComponentsState.Unsupported;
 			bool runtime = FindRuntimeLibrary() != null && HasCurrentRuntimeVersion();
 			bool model = File.Exists(ModelPath);
 			if (runtime && model) return AiComponentsState.Ready;
@@ -128,6 +147,8 @@ namespace VDF.Core.AI {
 			if (TestOverrideModelPath != null)
 				return;
 			AiComponentsState state = GetState();
+			if (state == AiComponentsState.Unsupported)
+				throw new PlatformNotSupportedException(UnsupportedMessage);
 			if (state != AiComponentsState.Ready)
 				throw new InvalidOperationException(
 					$"AI matching components are not available ({state}). " +
@@ -172,11 +193,38 @@ namespace VDF.Core.AI {
 			if (resolverInstalled) return;
 			lock (resolverLock) {
 				if (resolverInstalled) return;
+				DisableRuntimeTelemetry();
 				NativeLibrary.SetDllImportResolver(typeof(InferenceSession).Assembly,
 					(name, _, _) => ResolveRuntimeImport(name, FindRuntimeLibrary()));
 				resolverInstalled = true;
 			}
 		}
+
+		/// <summary>
+		/// ONNX Runtime reports its use to Microsoft unless told otherwise. The
+		/// Linux and macOS libraries do that over HTTPS on their own and keep a device ID on disk
+		/// (docs/Privacy.md in their repo), while VDF promises that nothing leaves the computer.
+		/// This variable is their complete off switch, but they read it only once, when the runtime
+		/// starts, so it has to be set before the library is loaded. The Windows library ignores it
+		/// and only writes Windows trace events, which OnnxEmbedder turns off through the API.
+		/// </summary>
+		static void DisableRuntimeTelemetry() {
+			Environment.SetEnvironmentVariable(TelemetryOffVariable, "1");
+			// Outside Windows .NET keeps its own copy of the environment, which native code never sees.
+			int result = OperatingSystem.IsWindows() ? 0
+				: OperatingSystem.IsMacOS() ? SetEnvMac(TelemetryOffVariable, "1", 1)
+				: SetEnvLinux(TelemetryOffVariable, "1", 1);
+			if (result != 0)
+				throw new InvalidOperationException($"Could not switch off the usage reports of ONNX Runtime (error {Marshal.GetLastPInvokeError()}), so it was not loaded.");
+		}
+
+		internal const string TelemetryOffVariable = "ORT_DISABLE_TELEMETRY";
+
+		[LibraryImport("libc", EntryPoint = "setenv", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
+		private static partial int SetEnvLinux(string name, string value, int overwrite);
+
+		[LibraryImport("/usr/lib/libc.dylib", EntryPoint = "setenv", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
+		private static partial int SetEnvMac(string name, string value, int overwrite);
 
 		/// <summary>
 		/// Loads the downloaded runtime before anything touches an OnnxRuntime type. A load
@@ -239,36 +287,37 @@ namespace VDF.Core.AI {
 			return missing;
 		}
 
-		/// <summary>
-		/// Where to fetch the runtime for this platform: the archive URL, its file name and
-		/// the directory inside the archive holding the native libraries (null = the
-		/// archive's <c>lib/</c> directory, as in the GitHub release archives).
-		/// </summary>
-		internal static (Uri Url, string ArchiveFileName, string? NativeDirectory) GetRuntimeDownloadPlan() {
-			string os =
-				RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? "win" :
-				RuntimeInformation.IsOSPlatform(OSPlatform.OSX) ? "osx" :
-				RuntimeInformation.IsOSPlatform(OSPlatform.Linux) ? "linux" :
-				throw new PlatformNotSupportedException("AI matching is not supported on this operating system.");
-			if (UsesDirectMLRuntime) {
-				string rid = RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? "win-arm64" : "win-x64";
+		internal readonly record struct DownloadSource(Uri Url, string Sha256);
+
+		/// <summary>Choose the exact pinned archive and hash for each runtime flavor.
+		/// The upstream 1.32 mirror is not compatible with the fork's 1.23 C API.</summary>
+		internal static IReadOnlyList<DownloadSource> GetRuntimeSources(string platform, bool directML) {
+			if (directML) {
+				if (platform is not ("win-x64" or "win-arm64"))
+					throw new PlatformNotSupportedException("DirectML runtime is Windows-only.");
 				const string package = "microsoft.ml.onnxruntime.directml";
 				string nupkg = $"{package}.{DirectMLRuntimeVersion}.nupkg";
-				return (new Uri($"https://api.nuget.org/v3-flatcontainer/{package}/{DirectMLRuntimeVersion}/{nupkg}"),
-					nupkg, $"runtimes/{rid}/native");
+				return new DownloadSource[] {
+					new(new Uri($"https://api.nuget.org/v3-flatcontainer/{package}/{DirectMLRuntimeVersion}/{nupkg}"), DirectMLSha256),
+				};
 			}
-			string arch = RuntimeInformation.ProcessArchitecture switch {
-				Architecture.X64 => os == "osx" ? "x86_64" : "x64",
-				Architecture.Arm64 => os == "linux" ? "aarch64" : "arm64",
-				_ => throw new PlatformNotSupportedException($"AI matching is not supported on {RuntimeInformation.ProcessArchitecture}.")
+			RuntimePackage packageInfo = RuntimePackages[platform];
+			return new DownloadSource[] {
+				new(new Uri($"https://github.com/microsoft/onnxruntime/releases/download/v{CpuRuntimeVersion}/{packageInfo.MicrosoftArchive}"), packageInfo.Sha256),
 			};
-			string ext = os == "win" ? "zip" : "tgz";
-			string file = $"onnxruntime-{os}-{arch}-{CpuRuntimeVersion}.{ext}";
-			return (new Uri($"https://github.com/microsoft/onnxruntime/releases/download/v{CpuRuntimeVersion}/{file}"), file, null);
+		}
+
+		internal static (Uri Url, string ArchiveFileName, string? NativeDirectory) GetRuntimeDownloadPlan() {
+			bool directML = UsesDirectMLRuntime;
+			var source = GetRuntimeSources(Platform, directML)[0];
+			return (source.Url, Path.GetFileName(source.Url.LocalPath),
+				directML ? $"runtimes/{Platform}/native" : null);
 		}
 
 		/// <summary>Downloads whatever is missing (runtime and/or model). Safe to call when Ready.</summary>
 		public static async Task DownloadAsync(IProgress<AiDownloadProgress>? progress, CancellationToken token) {
+			if (!IsSupported)
+				throw new PlatformNotSupportedException(UnsupportedMessage);
 			Directory.CreateDirectory(AiFolder);
 			using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(15) };
 
@@ -277,15 +326,14 @@ namespace VDF.Core.AI {
 				downloads.Add(ct => DownloadRuntimeAsync(http, progress, ct));
 			if (!File.Exists(ModelPath))
 				downloads.Add(ct => DownloadModelAsync(http, progress, ct));
-			// The two archives come from different hosts (onnxruntime GitHub release vs
-			// the model mirror), so fetching them concurrently roughly halves the
-			// first-use wait. Consumers already key progress off AiDownloadProgress.Step.
+			// Both at once shortens the first-use wait. Consumers already key progress off
+			// AiDownloadProgress.Step.
 			await RunDownloadsAsync(downloads, token);
 		}
 
 		/// <summary>
 		/// Runs the given downloads concurrently. The first failure cancels the
-		/// remaining downloads (no point finishing a 100 MB sibling once the feature
+		/// remaining downloads (no point finishing the sibling once the feature
 		/// cannot become ready) and its exception surfaces — specifically NOT the
 		/// sibling's induced OperationCanceledException, which Task.WhenAll would
 		/// otherwise rethrow when the canceled task comes first in the list.
@@ -321,74 +369,108 @@ namespace VDF.Core.AI {
 			}
 		}
 
+		/// <summary>
+		/// Downloads from the first source that delivers the pinned bytes and returns the file.
+		/// A source that fails, or delivers anything else, is skipped; the last one's error surfaces.
+		/// </summary>
+		internal static async Task<string> DownloadVerifiedAsync(HttpClient http, IReadOnlyList<DownloadSource> sources,
+			Func<DownloadSource, string> destination, string step, IProgress<AiDownloadProgress>? progress, CancellationToken token) {
+			for (int i = 0; ; i++) {
+				DownloadSource source = sources[i];
+				string path = destination(source);
+				try {
+					await DownloadUtils.DownloadFileAsync(http, source.Url, path, step,
+						(done, total) => progress?.Report(new AiDownloadProgress(step, done, total)), token);
+					string hash;
+					await using (FileStream file = File.OpenRead(path))
+						hash = Convert.ToHexString(await SHA256.HashDataAsync(file, token));
+					if (!hash.Equals(source.Sha256, StringComparison.OrdinalIgnoreCase))
+						throw new IOException($"{step} download failed the integrity check (SHA256 {hash}, expected {source.Sha256}).");
+					return path;
+				}
+				catch (Exception e) when (i < sources.Count - 1 && !token.IsCancellationRequested) {
+					Logger.Instance.Info($"{step}: {source.Url} did not work ({e.Message}), trying {sources[i + 1].Url}.");
+				}
+			}
+		}
+
 		static async Task DownloadRuntimeAsync(HttpClient http, IProgress<AiDownloadProgress>? progress, CancellationToken token) {
-			(Uri url, string archiveName, string? nativeDirectory) = GetRuntimeDownloadPlan();
+			string platform = Platform;
+			bool directML = UsesDirectMLRuntime;
+			string marker = RuntimeVersionMarker;
 			// Per-attempt temp dir: a fixed shared path let two VDF processes (GUI + CLI,
 			// or Web + CLI in one container) clobber each other's in-progress download —
 			// FileShare.None collisions, or one process's cleanup deleting the other's files.
 			string tempRoot = Path.Combine(Path.GetTempPath(), $"VDF.AiDownload.{Guid.NewGuid():N}");
 			Directory.CreateDirectory(tempRoot);
-			string archivePath = Path.Combine(tempRoot, archiveName);
 			try {
-				string runtimeStep = $"ONNX Runtime {RuntimeVersion}";
-				await DownloadUtils.DownloadFileAsync(http, url, archivePath, runtimeStep,
-					(done, total) => progress?.Report(new AiDownloadProgress(runtimeStep, done, total)), token);
-
-				string extractDir = Path.Combine(tempRoot, "extracted");
-				Directory.CreateDirectory(extractDir);
-				ArchiveUtils.Extract(archivePath, extractDir,
-					archiveName.EndsWith(".tgz", StringComparison.OrdinalIgnoreCase) ? ArchiveKind.TarGz : ArchiveKind.Zip);
-
-				// Purge any previously installed runtime BEFORE copying: the Linux/macOS
-				// library names carry the version (libonnxruntime.so.1.23.2), so upgraded
-				// installs would otherwise accumulate versions and FindRuntimeLibrary's
-				// tie-break could keep loading the stale one while the marker claims the
-				// new version — with GetState() reporting Ready, only deleting the ai
-				// folder by hand would have recovered.
-				foreach (string old in Directory.EnumerateFiles(AiFolder)) {
-					string oldName = Path.GetFileName(old);
-					if (oldName.Contains("onnxruntime", StringComparison.OrdinalIgnoreCase))
-						try { File.Delete(old); } catch { /* loaded/locked — overwritten below */ }
-				}
-
-				// Release archives lay out onnxruntime-<rid>-<ver>/lib/<libraries>; the DirectML
-				// NuGet package keeps them in runtimes/<rid>/native. Flatten into AiFolder.
-				string? libDir = nativeDirectory != null
-					? Path.Combine(extractDir, nativeDirectory.Replace('/', Path.DirectorySeparatorChar))
-					: Directory.EnumerateDirectories(extractDir, "lib", SearchOption.AllDirectories).FirstOrDefault();
-				if (libDir == null || !Directory.Exists(libDir))
-					throw new IOException($"Downloaded ONNX Runtime archive has no {nativeDirectory ?? "lib/"} directory ({archiveName}).");
-				foreach (string file in Directory.EnumerateFiles(libDir)) {
-					string name = Path.GetFileName(file);
-					if (name.EndsWith(".pdb", StringComparison.OrdinalIgnoreCase) || name.EndsWith(".lib", StringComparison.OrdinalIgnoreCase)) continue;
-					File.Copy(file, Path.Combine(AiFolder, name), overwrite: true);
-				}
-				await File.WriteAllTextAsync(Path.Combine(AiFolder, VersionMarkerFileName), RuntimeVersionMarker, token);
-				if (FindRuntimeLibrary() == null)
-					throw new IOException("ONNX Runtime archive extracted but no runtime library was found in it.");
+				string archive = await DownloadVerifiedAsync(http, GetRuntimeSources(platform, directML),
+					source => Path.Combine(tempRoot, Path.GetFileName(source.Url.LocalPath)),
+					$"ONNX Runtime {RuntimeVersion}", progress, token);
+				token.ThrowIfCancellationRequested();
+				InstallRuntime(archive, RuntimePackages[platform].Library, AiFolder, directML ? $"runtimes/{platform}/native" : null, marker);
 			}
 			finally {
 				try { Directory.Delete(tempRoot, true); } catch { }
 			}
 		}
 
+		/// <summary>
+		/// Puts the library and its license texts from either archive into <paramref name="folder"/>.
+		/// Only the one file VDF loads: Microsoft's archives also hold import libraries, debug
+		/// symbols and, on Linux and macOS, the same library under three names.
+		/// </summary>
+		internal static void InstallRuntime(string archivePath, string libraryName, string folder, string? nativeDirectory = null, string? runtimeMarker = null) {
+			string extractDir = archivePath + ".extracted";
+			Directory.CreateDirectory(extractDir);
+			ArchiveUtils.Extract(archivePath, extractDir,
+				archivePath.EndsWith(".tgz", StringComparison.OrdinalIgnoreCase) ? ArchiveKind.TarGz : ArchiveKind.Zip);
+
+			string? Find(params string[] names) => names
+				.SelectMany(name => Directory.EnumerateFiles(extractDir, name, SearchOption.AllDirectories))
+				.FirstOrDefault();
+			string library = (nativeDirectory == null ? Find(libraryName) :
+				File.Exists(Path.Combine(extractDir, nativeDirectory, libraryName)) ? Path.Combine(extractDir, nativeDirectory, libraryName) : null)
+				?? throw new IOException($"No {libraryName} in the ONNX Runtime archive ({Path.GetFileName(archivePath)}).");
+
+			if (nativeDirectory != null && !File.Exists(Path.Combine(extractDir, nativeDirectory, "onnxruntime_providers_shared.dll")))
+				throw new IOException("DirectML archive lacks its native provider companion.");
+
+			// Purge any previously installed runtime BEFORE copying: older VDF versions kept
+			// Microsoft's file names, which carry the version (libonnxruntime.so.1.23.2), so
+			// FindRuntimeLibrary could keep loading the stale one while the marker claims the
+			// new version. The marker goes first: without it, an interrupted install counts as
+			// missing instead of Ready.
+			File.Delete(Path.Combine(folder, VersionMarkerFileName));
+			foreach (string old in Directory.EnumerateFiles(folder)) {
+				if (Path.GetFileName(old).Contains("onnxruntime", StringComparison.OrdinalIgnoreCase))
+					try { File.Delete(old); } catch { /* loaded/locked — overwritten below */ }
+			}
+
+			File.Copy(library, Path.Combine(folder, libraryName), overwrite: true);
+			// The DirectML package contains an architecture-specific provider companion.
+			if (nativeDirectory != null) {
+				string provider = Path.Combine(extractDir, nativeDirectory, "onnxruntime_providers_shared.dll");
+				File.Copy(provider, Path.Combine(folder, "onnxruntime_providers_shared.dll"), overwrite: true);
+			}
+			foreach (string text in new[] { "LICENSE", "ThirdPartyNotices" }) {
+				string target = $"onnxruntime-{text}.txt";
+				if (Find(target, $"{text}.txt", text) is { } source)
+					File.Copy(source, Path.Combine(folder, target), overwrite: true);
+			}
+			File.WriteAllText(Path.Combine(folder, VersionMarkerFileName), runtimeMarker ?? RuntimeVersionMarker);
+		}
+
 		static async Task DownloadModelAsync(HttpClient http, IProgress<AiDownloadProgress>? progress, CancellationToken token) {
 			// Unique temp name for the same two-process reason as the runtime download;
 			// the final File.Move is atomic either way.
 			string tempPath = ModelPath + $".{Guid.NewGuid():N}.download";
-			Action<long, long?> onProgress = (done, total) => progress?.Report(new AiDownloadProgress("AI model", done, total));
+			var sources = new DownloadSource[] {
+				new(new Uri(MirrorUrl + ModelFileName), ModelSha256),
+				new(new Uri(ModelFallbackUrl), ModelSha256),
+			};
 			try {
-				try {
-					await DownloadUtils.DownloadFileAsync(http, new Uri(ModelPrimaryUrl), tempPath, "AI model", onProgress, token);
-				}
-				catch (Exception e) when (e is not OperationCanceledException) {
-					Logger.Instance.Info($"AI model mirror unavailable ({e.Message}), falling back to upstream source.");
-					await DownloadUtils.DownloadFileAsync(http, new Uri(ModelFallbackUrl), tempPath, "AI model", onProgress, token);
-				}
-
-				string hash = Convert.ToHexString(SHA256.HashData(await File.ReadAllBytesAsync(tempPath, token)));
-				if (!hash.Equals(ModelSha256, StringComparison.OrdinalIgnoreCase))
-					throw new IOException($"AI model download failed the integrity check (SHA256 {hash}, expected {ModelSha256}).");
+				await DownloadVerifiedAsync(http, sources, _ => tempPath, "AI model", progress, token);
 				File.Move(tempPath, ModelPath, overwrite: true);
 			}
 			finally {

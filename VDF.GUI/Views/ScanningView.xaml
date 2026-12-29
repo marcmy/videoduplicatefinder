@@ -54,7 +54,7 @@
           <Run Text="{Binding TimeElapsed, Mode=OneWay}" />
         </TextBlock>
         <TextBlock Classes="ltr" FontSize="12" Opacity="{DynamicResource VdfTextFaintOpacity}" MaxWidth="520"
-                   FontFamily="Cascadia Mono,Consolas,monospace"
+                   FontFamily="Cascadia Mono,Consolas,DejaVu Sans Mono,Liberation Mono,monospace"
                    TextTrimming="PrefixCharacterEllipsis"
                    Text="{Binding ScanCurrentFile}" />
       </StackPanel>

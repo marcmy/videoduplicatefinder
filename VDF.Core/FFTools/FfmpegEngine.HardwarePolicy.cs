@@ -454,7 +454,7 @@ namespace VDF.Core.FFTools {
 		}
 
 		internal static AVHWDeviceType GetConfiguredHardwareDeviceType(bool enableHardwareAcceleration = true) {
-			if (!enableHardwareAcceleration)
+			if (!enableHardwareAcceleration || HardwareDisabledForSession)
 				return AVHWDeviceType.AV_HWDEVICE_TYPE_NONE;
 
 			// Vulkan through the in-process native binding can segfault the app on

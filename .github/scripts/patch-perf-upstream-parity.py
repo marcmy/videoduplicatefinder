@@ -322,6 +322,8 @@ def patch_ai_corrupt_fast_fail() -> None:
     )
     new_native_call = (
         "\t\t\tbool skipRemainingAiProcessRetries = false;\n"
+        "\t\t\tbool nativeFailed = false, isRetry = IsRetry(videoFile, initiallyMissingGray.Count);\n"
+        "\t\t\tFfmpegErrorCategory nativeFailureCategory = FfmpegErrorCategory.Unknown;\n"
         "\t\t\tif (ShouldUseNativeBinding) {\n"
         "\t\t\t\tbool nativeSucceeded = TryExtractGrayAndAiNativeBatch(\n"
         "\t\t\t\t\tvideoFile,\n"
@@ -329,9 +331,10 @@ def patch_ai_corrupt_fast_fail() -> None:
         "\t\t\t\t\tmaxSamplingDurationSeconds,\n"
         "\t\t\t\t\tembeddingSink,\n"
         "\t\t\t\t\textendedLogging,\n"
-        "\t\t\t\t\tout FfmpegErrorCategory nativeFailureCategory,\n"
+        "\t\t\t\t\tout nativeFailureCategory,\n"
         "\t\t\t\t\tout AVHWDeviceType nativeFailureHardwareDeviceType);\n"
-        "\t\t\t\tif (!nativeSucceeded &&\n"
+        "\t\t\t\tnativeFailed = !nativeSucceeded;\n"
+        "\t\t\t\tif (!nativeSucceeded && TrustsNativeCorruptVerdict(isRetry) &&\n"
         "\t\t\t\t\tShouldSkipProcessRetryForCorruptFile(\n"
         "\t\t\t\t\t\tnativeFailureCategory,\n"
         "\t\t\t\t\t\tnativeFailureHardwareDeviceType)) {\n"

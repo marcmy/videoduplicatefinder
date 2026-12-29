@@ -27,6 +27,7 @@ using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.Arm;
 using System.Text.Json;
 using VDF.Core.FFTools;
 using VDF.Core.Utils;
@@ -52,7 +53,7 @@ namespace VDF.Core {
 		public byte[]? NoThumbnailImage;
 
 		internal PauseTokenSource pauseTokenSource = new();
-		CancellationTokenSource cancelationTokenSource = new();
+		internal CancellationTokenSource cancelationTokenSource = new();
 		internal readonly List<float> positionList = new();
 		/// <summary>
 		/// Frames per video the last scan in this process sampled. With the nested layout
@@ -74,6 +75,10 @@ namespace VDF.Core {
 		// Live only while a scan's hashing phase runs (see StartSearch): receives decoded
 		// 224x224 RGB frames and writes int8 embeddings into the union embedding sidecar.
 		AI.EmbeddingPipeline? aiEmbeddingPipeline;
+		// Paths BuildFileList just enumerated. GatherInfos skips its existence check for these: on a
+		// network share each check is a round trip, repeated for every file on every rescan. Only
+		// valid until gathering ends, so a later compare-only run checks the disk again.
+		internal HashSet<string>? filesFoundThisScan;
 		// The union pass's embedding sidecar. Loaded when an AI-enabled scan starts (or
 		// lazily for a compare-only run), saved after the hashing phase, and released once
 		// the compare snapshots are built — embeddings only occupy memory while needed.
@@ -107,11 +112,19 @@ namespace VDF.Core {
 				catch { /* priority is a nicety; never let it break a scan */ }
 			}
 		}
+		/// <summary>False once a scan has really ended: <see cref="Stop"/> raises ScanAborted while its threads are still finishing.</summary>
+		internal bool IsScanRunning => isScanning;
 		int scanProgressMaxValue;
 		readonly Stopwatch SearchTimer = new();
 		public Stopwatch ElapsedTimer = new();
 		int processedFiles;
-		DateTime startTime = DateTime.Now;
+		// The phase clock reads ElapsedTimer, which Pause stops: a wall-clock start counted paused
+		// time as work and inflated the estimate after every pause.
+		TimeSpan phaseStartElapsed;
+		// Optional cost of the phase's items, for phases whose items differ wildly in cost (see
+		// EstimateRemainingByWork). Zero total means "count items", as before.
+		long progressWorkTotal;
+		long progressWorkDone;
 		readonly ScanProgress progress = new(TimeSpan.FromMilliseconds(300));
 		// Elapsed and Remaining only ever reach a frontend on a Progress event, and a phase can
 		// run for minutes without completing a single file — the partial-clip visual gate decodes
@@ -122,6 +135,11 @@ namespace VDF.Core {
 		static readonly TimeSpan progressHeartbeatIntervall = TimeSpan.FromMilliseconds(500);
 		readonly Timer progressHeartbeat;
 		const int maxExcludedLogsPerReason = 5;
+		// On a network share each directory listing is a round trip, so listing several folders at once hides the latency.
+		const int networkFolderWalkParallelism = 8;
+		/// <summary>Folders listed at once. A setting of 1 promises one read at a time, on network shares too.</summary>
+		internal static int FolderWalkParallelism(bool isNetwork, int maxDegreeOfParallelism) =>
+			isNetwork && maxDegreeOfParallelism != 1 ? networkFolderWalkParallelism : 1;
 		readonly ConcurrentDictionary<string, int> excludedReasonCounts = new();
 		readonly ConcurrentDictionary<string, int> excludedReasonLoggedCounts = new();
 		// Files whose stored pHash for the comparison position is null. Dedupes the
@@ -149,10 +167,12 @@ namespace VDF.Core {
 		string T(string key, params object[] args) =>
 			LanguageService.Instance.Get(Settings.LanguageCode, key, args);
 
-		internal void InitProgress(int count, string stage) {
-			startTime = DateTime.UtcNow;
+		internal void InitProgress(int count, string stage, long workTotal = 0) {
+			phaseStartElapsed = ElapsedTimer.Elapsed;
 			scanProgressMaxValue = count;
 			processedFiles = 0;
+			progressWorkTotal = workTotal;
+			progressWorkDone = 0;
 			lastCheckpointTime = DateTime.UtcNow;
 			driveProgressTracker = null; // compare phases re-init progress; they have no per-drive data
 			// Publish the new phase's zeroed counters at once. A phase whose first item takes minutes
@@ -255,8 +275,25 @@ namespace VDF.Core {
 			return TimeSpan.FromTicks(phaseElapsed.Ticks * remaining / (processed + 1));
 		}
 
-		TimeSpan EstimateRemaining(int processed, int maxPosition) =>
-			EstimateRemaining(DateTime.UtcNow.Subtract(startTime), processed, maxPosition);
+		/// <summary>
+		/// The same extrapolation over the cost of the work instead of the number of items: when a
+		/// few items take minutes and the rest milliseconds, the item count says nothing about the
+		/// time left. Until some cost has been done there is nothing to extrapolate from, so the
+		/// caller falls back to the item count (null).
+		/// </summary>
+		internal static TimeSpan? EstimateRemainingByWork(TimeSpan phaseElapsed, long workDone, long workTotal) {
+			if (workTotal <= 0 || workDone <= 0 || phaseElapsed <= TimeSpan.Zero)
+				return null;
+			if (workDone >= workTotal)
+				return TimeSpan.Zero;
+			return TimeSpan.FromTicks((long)(phaseElapsed.Ticks * ((double)(workTotal - workDone) / workDone)));
+		}
+
+		internal TimeSpan EstimateRemaining(int processed, int maxPosition) {
+			TimeSpan phaseElapsed = ElapsedTimer.Elapsed - phaseStartElapsed;
+			return EstimateRemainingByWork(phaseElapsed, Interlocked.Read(ref progressWorkDone), progressWorkTotal)
+				?? EstimateRemaining(phaseElapsed, processed, maxPosition);
+		}
 
 		/// <summary>
 		/// <see cref="progressHeartbeat"/>'s callback. The worker-thread pushes raise Progress inside
@@ -306,7 +343,10 @@ namespace VDF.Core {
 			TryDatabaseCheckpoint();
 		}
 
-		internal void IncrementProgress(string path) {
+		/// <param name="work">This item's share of the phase's workTotal (see InitProgress); ignored when the phase counts items.</param>
+		internal void IncrementProgress(string path, long work = 0) {
+			if (work > 0)
+				Interlocked.Add(ref progressWorkDone, work);
 			// Atomic: workers of all concurrent drive groups increment this counter, and a
 			// torn increment would lose the processedFiles == scanProgressMaxValue final push.
 			int processed = Interlocked.Increment(ref processedFiles);
@@ -381,6 +421,7 @@ namespace VDF.Core {
 				try {
 					if (!cancelationTokenSource.IsCancellationRequested && Settings.UseAiMatching) {
 						unionEmbeddingStore = AI.UnionEmbeddingStore.Load();
+						unionEmbeddingStore.RekeyToDatabaseSpellings(AllDatabasePaths());
 						aiEmbeddingPipeline = new AI.EmbeddingPipeline(AI.AiComponents.ModelPath, unionEmbeddingStore, cancelationTokenSource.Token);
 					}
 					Logger.Instance.Info(T("Log.GatheringMediaInfo"));
@@ -396,6 +437,7 @@ namespace VDF.Core {
 					}
 				}
 				finally {
+					filesFoundThisScan = null;
 					aiEmbeddingPipeline?.Dispose();
 					aiEmbeddingPipeline = null;
 					// Persist whatever got embedded — also on cancel/error, the work is
@@ -426,9 +468,9 @@ namespace VDF.Core {
 				}
 				if (!stopped || keepPartial) {
 					if (keepPartial)
-						RunCompare(finishingStoppedScan: true);
+						RunCompare(continuesSearch: false, finishingStoppedScan: true);
 					else if (searchAndCompare)
-						StartCompare();
+						RunCompare(continuesSearch: true);
 					else
 						isScanning = false; // search-only: no StartCompare to clear it
 				}
@@ -453,10 +495,10 @@ namespace VDF.Core {
 			bool fingerprintingStarted, bool keepPartialResultsOnStop) =>
 			stopped && searchAndCompare && fingerprintingStarted && keepPartialResultsOnStop;
 
-		public void StartCompare() => RunCompare(finishingStoppedScan: false);
+		public void StartCompare() => RunCompare(continuesSearch: false);
 
 		/// <summary>Test hook: the compare that finishes a search stopped while fingerprinting.</summary>
-		internal void StartCompareFinishingStoppedScan() => RunCompare(finishingStoppedScan: true);
+		internal void StartCompareFinishingStoppedScan() => RunCompare(continuesSearch: false, finishingStoppedScan: true);
 
 		/// <param name="finishingStoppedScan">
 		/// The user stopped the search while fingerprinting and wants the results found so far:
@@ -465,7 +507,7 @@ namespace VDF.Core {
 		/// a fresh, uncancelled token, so without this they would all run, one phase after
 		/// another, after the user pressed Stop.
 		/// </param>
-		async void RunCompare(bool finishingStoppedScan) {
+		async void RunCompare(bool continuesSearch, bool finishingStoppedScan = false) {
 			try {
 				// Standalone compare runs (GUI compare-only rescan, CLI compare command) get
 				// their own log session; a compare chained to StartSearch stays in the scan's.
@@ -476,9 +518,12 @@ namespace VDF.Core {
 				compareIsChainedToSearch = false;
 				if (finishingStoppedScan)
 					ResultsArePartial = true;
-				PrepareCompare();
-				SearchTimer.Start();
-				ElapsedTimer.Start();
+				PrepareCompare(continuesSearch);
+				if (!pauseTokenSource.IsPaused) { // otherwise Resume starts them
+					SearchTimer.Start();
+					ElapsedTimer.Start();
+				}
+				await Task.Run(PrepareCompareEntries);
 				Logger.Instance.Info(T("Log.ScanForDuplicates"));
 				// No token on Task.Run: each pass observes the token itself. A token here only
 				// turns a Stop landing between the guard and the start into a
@@ -550,6 +595,9 @@ namespace VDF.Core {
 		/// </summary>
 		void AbortScanOnError(Exception ex) {
 			compareIsChainedToSearch = false;
+			// Normally cleared when gathering ends; a file list that died first must not leave
+			// stale "seen on disk" paths for a later compare-only run on this engine.
+			filesFoundThisScan = null;
 			if (ex is OperationCanceledException)
 				Logger.Instance.Info(T("Log.ScanAborted"));
 			else
@@ -665,11 +713,19 @@ namespace VDF.Core {
 		/// include/blacklist entries arrive as typed (CLI flags, Web text fields, JSON settings).
 		/// A relative path or trailing slash made the StartsWith inclusion check silently skip
 		/// every database entry — scans found 0 duplicates with no hint why (issue #790).
+		/// Only looks at the text: scans start on the UI thread, so anything that asks the disk
+		/// belongs in <see cref="ResolveScanPathSpellings"/>.
 		/// </summary>
 		void NormalizeScanPaths() {
 			static HashSet<string> Normalize(HashSet<string> paths) {
 				var result = new HashSet<string>();
 				foreach (var path in paths) {
+					// An exclude pattern without a root ("*sample*") matches folder names anywhere;
+					// as a path below the working directory it would match nothing.
+					if (path.IndexOfAny(['*', '?']) >= 0 && !Path.IsPathRooted(path)) {
+						result.Add(path);
+						continue;
+					}
 					string normalized = path;
 					try {
 						normalized = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
@@ -681,6 +737,21 @@ namespace VDF.Core {
 			}
 			Settings.IncludeList = Normalize(Settings.IncludeList);
 			Settings.BlackList = Normalize(Settings.BlackList);
+		}
+
+		/// <summary>Replaceable so tests can see when the disk is asked.</summary>
+		internal Func<string, string> resolveOnDiskSpelling = FileUtils.ResolveOnDiskSpelling;
+
+		/// <summary>
+		/// Gives the include and exclude folders their spelling on disk. Every scanned file path is
+		/// built from the include folders: on a case- or normalization-insensitive volume a
+		/// differently spelled one still resolves, and would otherwise make every file look new on
+		/// every scan. Lists each folder's parents, and an unreachable server can take seconds to
+		/// give up, so this must run on a background thread.
+		/// </summary>
+		void ResolveScanPathSpellings() {
+			Settings.IncludeList = Settings.IncludeList.Select(resolveOnDiskSpelling).ToHashSet();
+			Settings.BlackList = Settings.BlackList.Select(resolveOnDiskSpelling).ToHashSet();
 		}
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -697,7 +768,12 @@ namespace VDF.Core {
 			DatabaseUtils.Database.Select(e => e.Path).ToHashSet(
 				CoreUtils.IsWindows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
 
-		void PrepareCompare() {
+		/// <param name="continuesSearch">
+		/// The compare is the second half of a running scan. That scan's pause and stop state stays
+		/// in force: a pause clicked while the last files were read used to be dropped here, and the
+		/// comparison ran although the window said "Paused" (#937).
+		/// </param>
+		internal void PrepareCompare(bool continuesSearch = false) {
 			// Fail fast like PrepareSearch: the visual partial pass constructs the ONNX
 			// session at the END of a compare run — without this gate a compare-only run
 			// with missing components dies hours in with a raw DllNotFoundException. The
@@ -711,12 +787,38 @@ namespace VDF.Core {
 				!CanQuickRescanWith(Settings.ThumbnailCount))
 				throw new Exception("Number of thumbnails can't be changed to this value between quick rescans! Rescan has been aborted.");
 			NormalizeScanPaths();
-			if (DatabaseUtils.Database.Count == 0) {
+
+			if (!continuesSearch)
+				CancelAllTasks();
+
+			Duplicates.Clear();
+			SearchTimer.Reset();
+			if (!ElapsedTimer.IsRunning && !continuesSearch)
+				ElapsedTimer.Reset();
+
+			isScanning = true;
+		}
+
+		/// <summary>
+		/// The part of a compare's preparation that reads the disk or walks the whole database.
+		/// Runs on a background thread: compares are started from the UI thread.
+		/// </summary>
+		internal void PrepareCompareEntries() {
+			ResolveScanPathSpellings();
+			bool loadedHere = DatabaseUtils.Database.Count == 0;
+			if (loadedHere) {
 				// Also a compare-only concern: the database is normally loaded by
 				// StartSearch's BuildFileList, which never ran in this process (issue #790).
 				DatabaseUtils.CustomDatabaseFolder = Settings.CustomDatabaseFolder;
 				DatabaseUtils.InvalidateDatabaseFolder();
 				DatabaseUtils.LoadDatabase();
+			}
+			// BuildFileList normally drops these; without it a respelled file is compared with itself.
+			// Also needed when the database was loaded earlier (the GUI loads it at startup): include
+			// folders take their on-disk spelling, so entries stored under another one fall out of scope.
+			PruneStaleSpellings();
+			RespellEntriesUnderIncludeFolders();
+			if (loadedHere) {
 				// The invalid flag is not persisted and defaults to true; it is normally
 				// cleared per entry by StartSearch's hashing pass. Without this pass a
 				// compare-only run sees every imported entry as invalid (0 files compared).
@@ -746,15 +848,6 @@ namespace VDF.Core {
 			// after a full scan in the same session this finds nothing.
 			ScanCrashJournal.Initialize(DatabaseUtils.GetDatabaseFolderPath());
 			QuarantineCrashSuspects();
-
-			CancelAllTasks();
-
-			Duplicates.Clear();
-			SearchTimer.Reset();
-			if (!ElapsedTimer.IsRunning)
-				ElapsedTimer.Reset();
-
-			isScanning = true;
 		}
 
 		void CancelAllTasks() {
@@ -837,6 +930,7 @@ namespace VDF.Core {
 
 		Task BuildFileList(CancellationToken cancellationToken) => Task.Run(() => {
 
+			ResolveScanPathSpellings();
 			DatabaseUtils.LoadDatabase();
 			AdoptDatabaseSampleLayout();
 			QuarantineCrashSuspects();
@@ -847,21 +941,16 @@ namespace VDF.Core {
 				Settings.CombineGrayscaleAndPHash = false;
 			}
 
+			int prunedSpellings = PruneStaleSpellings();
+			if (prunedSpellings > 0)
+				Logger.Instance.Info($"Removed {prunedSpellings:N0} stale database entr{(prunedSpellings == 1 ? "y" : "ies")} left by case- or normalization-only renames");
+
 			int oldFileCount = DatabaseUtils.Database.Count;
 
-			// Index existing analysed entries by size so a path-miss below can be checked for being a
-			// MOVE (same content fingerprint, old path now gone) and relinked — reusing its analysis
-			// instead of re-decoding. Only OsHash-bearing entries are relink targets; keyed by size so
-			// we compute the new file's oshash only when a same-size analysed entry exists (zero reads
-			// on a fresh scan, where the DB is empty).
-			var relinkBySize = new Dictionary<long, List<FileEntry>>();
-			foreach (var e in DatabaseUtils.Database)
-				if (e.OsHash != null) {
-					if (!relinkBySize.TryGetValue(e.FileSize, out var lst))
-						relinkBySize[e.FileSize] = lst = new List<FileEntry>();
-					lst.Add(e);
-				}
+			var relinkBySize = BuildRelinkIndex();
+			var folderListings = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
 			int relinkedCount = 0;
+			filesFoundThisScan = new HashSet<string>(CoreUtils.IsWindows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
 
 			foreach (string path in Settings.IncludeList) {
 				if (cancellationToken.IsCancellationRequested)
@@ -874,7 +963,8 @@ namespace VDF.Core {
 				}
 
 				foreach (FileInfo file in FileUtils.GetFilesRecursive(path, Settings.IgnoreReadOnlyFolders, Settings.IgnoreReparsePoints,
-					Settings.IncludeSubDirectories, Settings.IncludeImages, Settings.BlackList.ToList(), cancellationToken)) {
+					Settings.IncludeSubDirectories, Settings.IncludeImages, Settings.BlackList.ToList(), cancellationToken,
+					FolderWalkParallelism(DriveScanPlanner.IsNetworkRoot(path), Settings.MaxDegreeOfParallelism))) {
 					if (cancellationToken.IsCancellationRequested)
 						return;
 					FileEntry fEntry;
@@ -889,13 +979,14 @@ namespace VDF.Core {
 					if (!DatabaseUtils.Database.TryGetValue(fEntry, out var dbEntry)) {
 						// Path not in the DB: either a genuinely new file or one moved/renamed from a
 						// path that's now gone. Relink the latter so its analysis survives the move.
-						if (TryRelinkMovedFile(fEntry, relinkBySize))
+						if (TryRelinkMovedFile(fEntry, relinkBySize, folderListings))
 							relinkedCount++;
 						else
 							DatabaseUtils.Database.Add(fEntry);
 					}
 					else
 						RefreshExistingEntry(fEntry, dbEntry);
+					filesFoundThisScan.Add(fEntry.Path);
 				}
 			}
 
@@ -911,6 +1002,10 @@ namespace VDF.Core {
 		// fingerprint PROVES the bytes unchanged. Anything unverifiable (either hash missing, file
 		// unreadable, or a pre-OsHash entry not yet backfilled) re-analyzes exactly as before.
 		internal static void RefreshExistingEntry(FileEntry fEntry, FileEntry dbEntry) {
+			// Windows matches paths case-insensitively, so a case-only rename lands here with the old
+			// spelling still stored. Take the spelling on disk so results and exports show the real name.
+			if (!dbEntry.Path.Equals(fEntry.Path, StringComparison.Ordinal))
+				DatabaseUtils.UpdateFilePath(fEntry.Path, dbEntry);
 			if (fEntry.FileSize != dbEntry.FileSize) {
 				DatabaseUtils.Database.Remove(dbEntry);
 				DatabaseUtils.Database.Add(fEntry);
@@ -931,19 +1026,135 @@ namespace VDF.Core {
 			}
 		}
 
+		// Databases written before case- and normalization-only renames were relinked can hold the
+		// same physical file twice (movie.mp4 and Movie.mp4, or café.mp4 in NFC and NFD). Both
+		// resolve on an insensitive volume, so the file was compared with itself. Drop the spelling
+		// that no longer exists on disk. Windows keys the database case-insensitively, but NFC/NFD
+		// twins can still arise there on a share served from a normalization-insensitive volume.
+		internal static int PruneStaleSpellings() {
+			var stale = new List<FileEntry>();
+			// A library kept twice on a case-sensitive volume (Videos and videos) makes every file a pair here.
+			var folderListings = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+			// Normalize() returns the same string when it is already NFC, so ASCII paths cost nothing.
+			foreach (var g in DatabaseUtils.Database.GroupBy(e => FileUtils.NormalizeOrSelf(e.Path), StringComparer.OrdinalIgnoreCase)) {
+				var spellings = g.ToList();
+				if (spellings.Count < 2)
+					continue;
+				var groupStale = spellings.Where(e => spellings.Any(o => !ReferenceEquals(o, e) &&
+					(FileUtils.IsStaleSpellingOf(e.Path, o.Path, folderListings) || IsUnresolvableSpellingOf(e, o)))).ToList();
+				// No spelling matches the disk (renamed more than once): keep one so the
+				// scan's relink moves it, and its analysis, to the current name instead of re-decoding.
+				if (groupStale.Count == spellings.Count)
+					groupStale.RemoveAt(0);
+				stale.AddRange(groupStale);
+			}
+			foreach (var e in stale) {
+				DatabaseUtils.Database.Remove(e);
+				Logger.Instance.Info($"Removed stale spelling from database: '{e.Path}'");
+			}
+			return stale.Count;
+		}
+
+		// Some SMB servers match a differently cased name only some of the time, so an old spelling
+		// can stop resolving even on a mount that reports itself case-insensitive. It is then a
+		// missing file, which normally keeps its entry; but the same content still on disk under the
+		// other spelling makes it a rename, and dropping it loses nothing a missing-file record keeps.
+		static bool IsUnresolvableSpellingOf(FileEntry e, FileEntry other) =>
+			e.OsHash != null && e.OsHash == other.OsHash && e.FileSize == other.FileSize &&
+			!File.Exists(e.Path) && File.Exists(other.Path);
+
+		// Include folders take their on-disk spelling, but paths stored before that keep the spelling
+		// that was typed, which IsInIncludeScope no longer matches. A full scan relinks them; a
+		// compare-only run doesn't scan, so respell them here. Only entries that fall under an include
+		// folder when case and normalization are ignored are touched, so out-of-scope (possibly
+		// offline) drives are never read.
+		internal int RespellEntriesUnderIncludeFolders() {
+			var includes = Settings.IncludeList.Select(FileUtils.NormalizeOrSelf).ToList();
+			var respellings = new List<(FileEntry Entry, string Path)>();
+			// Resolving lists every ancestor folder, so do it once per folder rather than per file.
+			// Only the folder decides scope; a file name's own spelling is left to the next scan's relink.
+			var folderSpellings = new Dictionary<string, string>(StringComparer.Ordinal);
+			foreach (var e in DatabaseUtils.Database) {
+				if (IsInIncludeScope(e))
+					continue;
+				string folder = FileUtils.NormalizeOrSelf(e.Folder);
+				// Mirrors IsInIncludeScope: without subdirectories only the include folder itself is in scope,
+				// so subfolder entries would stay out of scope after a respell and cost a listing each compare.
+				if (!includes.Any(f => Settings.IncludeSubDirectories ? IsAtOrUnder(folder, f) : folder.Equals(f, StringComparison.OrdinalIgnoreCase)))
+					continue;
+				if (!folderSpellings.TryGetValue(e.Folder, out var onDiskFolder))
+					folderSpellings[e.Folder] = onDiskFolder = FileUtils.ResolveOnDiskSpelling(e.Folder);
+				string onDisk = Path.Combine(onDiskFolder, Path.GetFileName(e.Path));
+				if (!onDisk.Equals(e.Path, StringComparison.Ordinal))
+					respellings.Add((e, onDisk));
+			}
+			int count = 0;
+			foreach (var (e, onDisk) in respellings) {
+				// Another entry already under the on-disk spelling is the same file; keep that one.
+				if (DatabaseUtils.Database.TryGetValue(new FileEntry { _Path = onDisk }, out var existing) && !ReferenceEquals(existing, e))
+					continue;
+				DatabaseUtils.UpdateFilePath(onDisk, e);
+				count++;
+			}
+			if (count > 0)
+				Logger.Instance.Info($"Respelled {count:N0} database entr{(count == 1 ? "y" : "ies")} to match the include folders on disk");
+			return count;
+		}
+
+		// Case- and normalization-blind version of IsInIncludeScope's prefix test, stopping at a folder
+		// boundary so "Media" doesn't take in "media2".
+		static bool IsAtOrUnder(string folder, string include) =>
+			folder.StartsWith(include, StringComparison.OrdinalIgnoreCase) &&
+			(folder.Length == include.Length || Path.EndsInDirectorySeparator(include) ||
+			 folder[include.Length] == Path.DirectorySeparatorChar || folder[include.Length] == Path.AltDirectorySeparatorChar);
+
+		// Index existing entries by size so a path-miss in BuildFileList can be checked for being a
+		// MOVE (same content fingerprint, old path now gone) or a respelling, and relinked — reusing its
+		// analysis instead of re-decoding. Keyed by size so the new file's oshash is computed only when a
+		// same-size entry exists (zero reads on a fresh scan, where the DB is empty).
+		internal static Dictionary<long, List<FileEntry>> BuildRelinkIndex() {
+			var relinkBySize = new Dictionary<long, List<FileEntry>>();
+			foreach (var e in DatabaseUtils.Database) {
+				if (!relinkBySize.TryGetValue(e.FileSize, out var lst))
+					relinkBySize[e.FileSize] = lst = new List<FileEntry>();
+				lst.Add(e);
+			}
+			return relinkBySize;
+		}
+
 		// Returns true if fEntry is a moved/renamed version of an existing analysed entry — same size
 		// and content fingerprint (oshash), and that entry's recorded path no longer exists — in which
 		// case the existing entry is re-keyed to the new path, preserving grayBytes/mediaInfo/PHashes so
 		// GatherInfos skips re-decoding it. Ambiguous matches (0 or >1 missing candidates with the same
-		// oshash) fall through to "new file" so we never reuse the wrong data.
-		internal bool TryRelinkMovedFile(FileEntry fEntry, Dictionary<long, List<FileEntry>> relinkBySize) {
+		// oshash) fall through to "new file" so we never reuse the wrong data. A respelled file that also
+		// changed returns false even though the database was updated: fEntry has replaced the old
+		// analysis, so adding it again is a no-op.
+		internal bool TryRelinkMovedFile(FileEntry fEntry, Dictionary<long, List<FileEntry>> relinkBySize,
+			Dictionary<string, HashSet<string>>? folderListings = null) {
 			if (!relinkBySize.TryGetValue(fEntry.FileSize, out var sameSize))
 				return false;
+
+			// A case- or normalization-only rename on an insensitive volume leaves the old spelling
+			// resolvable, which proves it is the same physical file — no fingerprint needed, so this also
+			// covers files too small for one and entries not yet backfilled. Re-key it, then let the usual
+			// modified-file check decide whether its analysis still holds.
+			foreach (var c in sameSize)
+				if (FileUtils.IsStaleSpellingOf(c.Path, fEntry.Path, folderListings)) {
+					string oldSpelling = c.Path;
+					DatabaseUtils.UpdateFilePath(fEntry.Path, c);
+					RefreshExistingEntry(fEntry, c);
+					Logger.Instance.Info($"Respelled file relinked: '{oldSpelling}' -> '{fEntry.Path}'");
+					// When the file also changed, RefreshExistingEntry already put fEntry in place of the old
+					// analysis: report false so it isn't counted as reused (the caller's Add is then a no-op).
+					return DatabaseUtils.Database.TryGetValue(fEntry, out var kept) && ReferenceEquals(kept, c);
+				}
+
 			// A move source is an entry whose recorded path is now gone. (A still-present path means it's
-			// a copy, not a move — leave it and treat the new path as a new file.)
+			// a copy, not a move — leave it and treat the new path as a new file.) Only fingerprinted
+			// entries can be matched to a moved file's content.
 			List<FileEntry>? missing = null;
 			foreach (var c in sameSize)
-				if (!File.Exists(c.Path))
+				if (c.OsHash != null && !File.Exists(c.Path))
 					(missing ??= new List<FileEntry>()).Add(c);
 			if (missing == null)
 				return false;
@@ -1008,7 +1219,7 @@ namespace VDF.Core {
 				reason = "file is marked as too dark";
 				return true;
 			}
-			if (!Settings.IncludeMissingFiles && !File.Exists(entry.Path)) {
+			if (!Settings.IncludeMissingFiles && filesFoundThisScan?.Contains(entry.Path) != true && !File.Exists(entry.Path)) {
 				reason = "file does not exist";
 				return true;
 			}
@@ -1086,6 +1297,10 @@ namespace VDF.Core {
 			return DatabaseUtils.LoadDatabase();
 		});
 		public static void SaveDatabase() => DatabaseUtils.SaveDatabase();
+		/// <inheritdoc cref="DatabaseUtils.SaveDatabaseInBackground"/>
+		public static Task SaveDatabaseInBackground() => DatabaseUtils.SaveDatabaseInBackground();
+		/// <inheritdoc cref="DatabaseUtils.FinishPendingSave"/>
+		public static void FinishPendingSave() => DatabaseUtils.FinishPendingSave();
 		public static void RemoveFromDatabase(FileEntry dbEntry) => DatabaseUtils.Database.Remove(dbEntry);
 
 		// A DB entry can outlive its file. We tell an intentional deletion from a temporarily
@@ -1163,8 +1378,16 @@ namespace VDF.Core {
 
 		async Task GatherInfos() {
 			try {
+				// Cost for the time-remaining estimate: on a rescan almost every file finishes in
+				// microseconds from the cache, and the few that need decoding take the time, so
+				// counting files said nothing. Size stands in for a file's cost because reading it
+				// (the whole audio track, over a network share) dominates.
+				var analysisCost = new Dictionary<FileEntry, long>(ReferenceEqualityComparer.Instance);
+				foreach (FileEntry entry in DatabaseUtils.Database)
+					if (NeedsAnalysis(entry))
+						analysisCost[entry] = Math.Max(1, entry.FileSize >> 20);
 				// per-file analysis reports its own sub-stages
-				InitProgress(DatabaseUtils.Database.Count, "");
+				InitProgress(DatabaseUtils.Database.Count, "", analysisCost.Values.Sum());
 				// Only in-scope entries count toward a drive's done/total — out-of-scope ones
 				// are skipped in microseconds and would otherwise dilute the drive bars.
 				bool CountsTowardDriveProgress(FileEntry entry) =>
@@ -1172,7 +1395,7 @@ namespace VDF.Core {
 				void CompleteEntry(FileEntry entry, DriveProgressTracker.Counter driveCounter) {
 					if (CountsTowardDriveProgress(entry))
 						driveCounter.Complete(entry.FileSize);
-					IncrementProgress(entry.Path);
+					IncrementProgress(entry.Path, analysisCost.GetValueOrDefault(entry));
 				}
 				ValueTask ProcessEntry(FileEntry entry, DriveProgressTracker.Counter driveCounter, CancellationToken token) {
 					if (!pauseTokenSource.TryWaitWhilePaused(token))
@@ -1219,7 +1442,9 @@ namespace VDF.Core {
 						// cached: move them onto the exact keys before any "already sampled" check.
 						entry.SnapCachedPositionKeys(positionList, Settings.MaxSamplingDurationSeconds);
 
-						if (Settings.IncludeMissingFiles && entry.grayBytes?.Count > 0) {
+						// Fully cached entries finish here without touching the file again. Videos need
+						// mediaInfo for their sample positions; one without it falls through to be probed.
+						if (entry.grayBytes?.Count > 0 && (entry.IsImage || entry.mediaInfo != null)) {
 							bool hasAllInformation = entry.IsImage && HasUsableCachedGray(entry, 0);
 							if (!entry.IsImage) {
 								hasAllInformation = true;
@@ -1251,7 +1476,8 @@ namespace VDF.Core {
 									ScanCrashJournal.Begin(ScanCrashJournal.PhaseAudio, cachedAudioPath);
 									try {
 										ExtractAudioFingerprint(entry, cancelationTokenSource.Token,
-											onProgress: p => ReportProgress(cachedAudioPath, audioStageLabel, (int)(p * 100), 100));
+											onProgress: p => ReportProgress(cachedAudioPath, audioStageLabel, (int)(p * 100), 100),
+											extendedLogging: Settings.ExtendedFFToolsLogging);
 									}
 									finally {
 										ScanCrashJournal.End();
@@ -1336,7 +1562,8 @@ namespace VDF.Core {
 							ScanCrashJournal.Begin(ScanCrashJournal.PhaseAudio, audioPath);
 							try {
 								ExtractAudioFingerprint(entry, cancelationTokenSource.Token,
-									onProgress: p => ReportProgress(audioPath, audioLabel, (int)(p * 100), 100));
+									onProgress: p => ReportProgress(audioPath, audioLabel, (int)(p * 100), 100),
+									extendedLogging: Settings.ExtendedFFToolsLogging);
 							}
 							finally {
 								ScanCrashJournal.End();
@@ -1406,8 +1633,8 @@ namespace VDF.Core {
 		}
 
 
-	internal static void ExtractAudioFingerprint(FileEntry entry, CancellationToken ct = default, Action<double>? onProgress = null) {
-		uint[]? fp = FFTools.ChromaprintEngine.ExtractFingerprint(entry.Path, false, ct, onProgress);
+	internal static void ExtractAudioFingerprint(FileEntry entry, CancellationToken ct = default, Action<double>? onProgress = null, bool extendedLogging = false) {
+		uint[]? fp = FFTools.ChromaprintEngine.ExtractFingerprint(entry.Path, extendedLogging, ct, onProgress);
 		if (fp == null && ct.IsCancellationRequested) {
 			// Stop/cancel mid-file is not a file error. Flagging here poisoned the entry
 			// permanently: both the AudioFingerprintError flag and the non-null empty
@@ -1543,6 +1770,42 @@ namespace VDF.Core {
 			(cached == null || cached.Length == GrayBytesUtils.Side * GrayBytesUtils.Side);
 
 		/// <summary>
+		/// Whether GatherInfos will have to read <paramref name="entry"/>'s file (probe, sample,
+		/// fingerprint or embed), judged from memory only, by the rules its cached shortcut uses.
+		/// Only steers the time-remaining estimate, so near enough is fine.
+		/// </summary>
+		internal bool NeedsAnalysis(FileEntry entry) {
+			// The disk-free exclusions InvalidEntry applies; its File.Exists and stat checks are left out
+			// because this runs from memory over the whole database.
+			if (Settings.IncludeImages == false && entry.IsImage)
+				return false;
+			if (Settings.BlackList.Any(f => IsBlackListed(entry.Folder, f)))
+				return false;
+			if (!Settings.ScanAgainstEntireDatabase && !IsInIncludeScope(entry))
+				return false;
+			if (entry.Flags.Has(EntryFlags.ManuallyExcluded) || entry.Flags.Has(EntryFlags.TooDark))
+				return false;
+			if (!FileUtils.IsPathFFmpegSafe(entry.Path))
+				return false;
+			if (entry.Flags.Has(EntryFlags.ThumbnailError) && !Settings.AlwaysRetryFailedSampling)
+				return false;
+			if (!(entry.grayBytes?.Count > 0) || (!entry.IsImage && entry.mediaInfo == null))
+				return true;
+			if (entry.IsImage) {
+				if (!HasUsableCachedGray(entry, 0) || aiEmbeddingPipeline?.WantsEmbedding(entry, 0) == true)
+					return true;
+			}
+			else {
+				for (int i = 0; i < positionList.Count; i++) {
+					double idx = GetGrayBytesIndex(entry, positionList[i]);
+					if (!HasUsableCachedGray(entry, idx) || aiEmbeddingPipeline?.WantsEmbedding(entry, idx) == true)
+						return true;
+				}
+			}
+			return NeedsAudioFingerprint(entry, Settings.EnablePartialClipDetection, Settings.AlwaysRetryFailedSampling);
+		}
+
+		/// <summary>
 		/// #881: databases migrated from the 16x16 era carry 256-byte gray frames verbatim,
 		/// and every "already sampled" gate keys on position presence — so they were reused
 		/// forever, and with pHash disabled nothing checked their size until
@@ -1675,6 +1938,22 @@ namespace VDF.Core {
 		internal bool CheckIfDuplicate(FileEntry entry, byte[]?[]? overrideGray, ulong[]? overridePHashes, FileEntry compItem, out float difference, out bool aiMatched) =>
 			CheckIfDuplicate(entry, overrideGray, overridePHashes, compItem, out difference, out aiMatched, out _);
 
+		/// <summary>An entry's sampled frames mirrored, with their pHashes when the scan compares those.</summary>
+		readonly record struct FlippedSnapshot(byte[]?[] Gray, ulong[]? PHashes);
+
+		FlippedSnapshot CreateFlippedSnapshot(FileEntry entry) {
+			byte[]?[] gray = CreateFlippedGrayBytes(entry);
+			return new(gray, Settings.UsePHashing || Settings.CombineGrayscaleAndPHash ? ComputePHashesFromGray(gray) : null);
+		}
+
+		/// <summary>
+		/// The mirrored half of the pair loop's verdict, for the checks a group goes through
+		/// afterwards. They have to accept what the pair loop accepts: checking only the plain
+		/// orientation dropped a mirrored copy again as soon as its original had another copy (#975).
+		/// </summary>
+		bool MatchesMirrored(FileEntry entry, FlippedSnapshot flippedEntry, FileEntry compItem) =>
+			CheckIfDuplicate(entry, flippedEntry.Gray, flippedEntry.PHashes, compItem, out _);
+
 		/// <summary>
 		/// The pair verdict: the classic gray-bytes/pHash check, unioned with the AI
 		/// embedding pass when <see cref="Settings.UseAiMatching"/> is on — a pair the
@@ -1799,6 +2078,9 @@ namespace VDF.Core {
 			// absorbed group's items instead of scanning every duplicate found so far
 			// while holding the lock.
 			Dictionary<Guid, List<DuplicateItem>> groupMembers = new();
+			// The mirrored frames of representatives that needed them, so a group with many
+			// candidates mirrors its representative once. Only touched under the lock.
+			Dictionary<FileEntry, FlippedSnapshot> flippedRepresentatives = new(ReferenceEqualityComparer.Instance);
 			int mergesBlocked = 0;
 			missingPHashFiles.Clear();
 
@@ -1826,6 +2108,8 @@ namespace VDF.Core {
 					if (unionEmbeddingStore.Count == 0)
 						Logger.Instance.Info("AI matching: no cached embeddings found — the AI pass will abstain. Run a scan to compute them.");
 				}
+				// Also when the scan phase loaded it: PrepareCompareEntries may have respelled entries since.
+				unionEmbeddingStore?.RekeyToDatabaseSpellings(AllDatabasePaths());
 				List<FileEntry> validated = new(ScanList.Count);
 				foreach (FileEntry entry in ScanList) {
 					if (TryBuildCompareSnapshot(entry, usePHashing)) {
@@ -1882,6 +2166,16 @@ namespace VDF.Core {
 				bucket.Add(entry);
 			}
 
+			bool MatchesRepresentative(FileEntry representative, FileEntry other) {
+				if (CheckIfDuplicate(representative, null, null, other, out _))
+					return true;
+				if (!Settings.CompareHorizontallyFlipped)
+					return false;
+				if (!flippedRepresentatives.TryGetValue(representative, out var flipped))
+					flippedRepresentatives.Add(representative, flipped = CreateFlippedSnapshot(representative));
+				return MatchesMirrored(representative, flipped, other);
+			}
+
 			void MergeDuplicate(FileEntry entry, FileEntry compItem, float difference, DuplicateFlags flags) {
 				lock (duplicateDict) {
 					bool foundBase = duplicateDict.TryGetValue(entry.Path, out DuplicateItem? existingBase);
@@ -1897,7 +2191,7 @@ namespace VDF.Core {
 							// pair pulls two unrelated groups together.
 							if (groupRepresentatives.TryGetValue(existingBase.GroupId, out var repBase) &&
 								groupRepresentatives.TryGetValue(existingComp.GroupId, out var repComp) &&
-								!CheckIfDuplicate(repBase, null, null, repComp, out _)) {
+								!MatchesRepresentative(repBase, repComp)) {
 								mergesBlocked++;
 								return; // Representatives aren't similar — don't merge.
 							}
@@ -1915,7 +2209,7 @@ namespace VDF.Core {
 					else if (foundBase) {
 						// New item joining an existing group — verify it matches the representative.
 						if (groupRepresentatives.TryGetValue(existingBase!.GroupId, out var rep) &&
-							!CheckIfDuplicate(rep, null, null, compItem, out _)) {
+							!MatchesRepresentative(rep, compItem)) {
 							mergesBlocked++;
 							return;
 						}
@@ -1926,7 +2220,7 @@ namespace VDF.Core {
 					else if (foundComp) {
 						// New item joining an existing group — verify it matches the representative.
 						if (groupRepresentatives.TryGetValue(existingComp!.GroupId, out var rep) &&
-							!CheckIfDuplicate(rep, null, null, entry, out _)) {
+							!MatchesRepresentative(rep, entry)) {
 							mergesBlocked++;
 							return;
 						}
@@ -2042,6 +2336,9 @@ namespace VDF.Core {
 			// Images are always compared linearly; bucketing is only applied to videos.
 			void CompareImages() {
 				Action<int> compareAction = i => {
+					if (!pauseTokenSource.TryWaitWhilePaused(cancelationTokenSource.Token))
+						return; // canceled while paused — the loop guards below end the iteration
+
 					var entry = imageEntries[i];
 					byte[]?[]? flippedGrayBytes = null;
 					if (Settings.CompareHorizontallyFlipped)
@@ -2184,6 +2481,8 @@ namespace VDF.Core {
 		}
 
 
+		internal long PartialPairsComputed; // pairs SlidingWindowCompare ran for in the last audio partial pass (tests)
+
 		/// <summary>
 		/// Phase 2 comparison: find pairs where a shorter video is a partial clip of a longer one,
 		/// using audio fingerprint sliding-window matching.  Results are added to Duplicates.
@@ -2192,19 +2491,17 @@ namespace VDF.Core {
 		internal void ScanForPartialDuplicates() {
 			Logger.Instance.Info("Partial clip detection: building fingerprint index...");
 
-			// Collect eligible videos: not an image, has a usable fingerprint, not already grouped.
+			// Collect eligible videos: not an image, has a usable fingerprint; of a group found
+			// before, one file.
 			// Exclude silent/all-zero fingerprints: they Hamming-match any other silent track
 			// at 100% and produce meaningless partial-clip groups. Older scan databases written
 			// before this check may still contain all-zero fingerprints, so filter at read time.
-			var alreadyGrouped = BuildAlreadyGroupedPathSet();
-			var videos = DatabaseUtils.Database
+			var videos = KeepOneFilePerGroup(DatabaseUtils.Database
 				.Where(e => !e.invalid && !e.IsImage &&
 						!e.Flags.Has(EntryFlags.SilentAudioTrack) &&
 						e.AudioFingerprint != null && e.AudioFingerprint.Length >= 2 &&
-						!IsSilentFingerprint(e.AudioFingerprint) &&
-						!alreadyGrouped.Contains(e.Path))
-				.OrderByDescending(e => e.mediaInfo?.Duration ?? TimeSpan.Zero)
-				.ToList();
+						!IsSilentFingerprint(e.AudioFingerprint))
+				.OrderByDescending(e => e.mediaInfo?.Duration ?? TimeSpan.Zero));
 
 			if (videos.Count < 2) {
 				Logger.Instance.Info("Partial clip detection: fewer than 2 eligible videos, skipping.");
@@ -2214,7 +2511,13 @@ namespace VDF.Core {
 			Logger.Instance.Info($"Partial clip detection: comparing {videos.Count} video(s) (fingerprint blocks: min={videos.Min(e => e.AudioFingerprint!.Length)}, max={videos.Max(e => e.AudioFingerprint!.Length)})...");
 
 			float simThreshold = (float)Settings.PartialClipSimilarityThreshold;
-			InitProgress(videos.Count - 1, T("Scan.Stage.PartialCompare"));
+			var cacheKey = new PartialClipCache.SettingsKey(simThreshold, Settings.PartialClipMinRatio, (int)Settings.FolderMatchMode, Settings.SameFolderDepth);
+			var identities = PartialClipCache.BuildIdentities(videos);
+			var cache = PartialClipCache.Load(PartialClipCache.FilePath, cacheKey, identities, out string cacheStatus);
+			long pairsComputed = 0;
+
+			long[] rowWork = EstimatePartialRowWork(videos, Settings.PartialClipMinRatio, cache.IsCovered);
+			InitProgress(videos.Count - 1, T("Scan.Stage.PartialCompare"), rowWork.Sum());
 
 			// Pairs just below the threshold may only be cut between two fingerprint blocks (#935).
 			var nearMisses = new ConcurrentBag<(int sourceIdx, int clipIdx)>();
@@ -2225,19 +2528,41 @@ namespace VDF.Core {
 					if ((videos[j].mediaInfo?.Duration ?? TimeSpan.Zero).TotalSeconds < 1.0)
 						return false;
 					// Fingerprint block sanity (each block ≈ 1 second)
-					return videos[j].AudioFingerprint!.Length < videos[i].AudioFingerprint!.Length;
+					return videos[j].AudioFingerprint!.Length <= videos[i].AudioFingerprint!.Length;
 				},
 				tryMatchPair: (i, j) => {
+					if (cache.IsCovered(i) && cache.IsCovered(j)) {
+						if (cache.IsOpenNearMiss(i, j))
+							nearMisses.Add((i, j)); // its second look never happened, so it is still due
+						return cache.TryGetMatch(i, j, out var cached) ? cached : null;
+					}
+					Interlocked.Increment(ref pairsComputed);
 					var (sim, offsetSec) = SlidingWindowCompare(videos[j].AudioFingerprint!, videos[i].AudioFingerprint!, nearMissThreshold);
 					if (sim >= simThreshold)
 						return (sim, offsetSec);
 					if (sim >= nearMissThreshold)
 						nearMisses.Add((i, j));
 					return null;
-				});
+				},
+				rowWork: i => rowWork[i]);
+			PartialPairsComputed = pairsComputed;
 
-			foreach (var match in RecheckNearMisses(videos, nearMisses, simThreshold))
+			// Derived from the computed pairs: a shared counter bumped for every cached pair would
+			// contend across threads over billions of pairs.
+			Logger.Instance.Info(cacheStatus == "loaded"
+				? $"Partial clip detection: reused {pairsChecked - pairsComputed} of {pairsChecked} pair result(s) from the cache."
+				: $"Partial clip detection: comparison cache not used ({cacheStatus}).");
+			// The pair comparison is the expensive part. Once it is complete, neither a Stop nor a
+			// crash while the near misses' files are read may lose it.
+			bool pairsComplete = !cancelationTokenSource.IsCancellationRequested;
+			if (pairsComplete)
+				PartialClipCache.Save(PartialClipCache.FilePath, cacheKey, identities, matches, nearMisses);
+
+			var (recheckedMatches, openNearMisses) = RecheckNearMisses(videos, nearMisses, simThreshold);
+			foreach (var match in recheckedMatches)
 				matches.Add(match);
+			if (pairsComplete && openNearMisses.Count < nearMisses.Count)
+				PartialClipCache.Save(PartialClipCache.FilePath, cacheKey, identities, matches, openNearMisses);
 
 			// --- Sequential phase: build groups from matches (preserving longest-source-first order) ---
 			// A clip is kept with its first (longest) matching source. Sources whose only
@@ -2246,13 +2571,10 @@ namespace VDF.Core {
 			// Optional visual gate: drop pairs that match audio but differ visually at the
 			// matched offset (e.g. videos sharing a backing track but otherwise unrelated).
 			// Uses pHash when Settings.UsePHashing is on, else 32x32 grayscale percentage diff.
+			var newMatches = DropKnownPairs(videos, matches);
 			var assignments = Settings.PartialClipRequireVisualMatch
-				? AssignAndVerifyPartialClips(videos, matches,
-					(source, clip, offsetSec) => {
-						bool pass = VerifyPartialClipVisually(source, clip, offsetSec, out float visualSim);
-						return (pass, visualSim);
-					})
-				: AssignPartialClipGroups(matches);
+				? AssignAndVerifyPartialClipsCached(videos, identities, newMatches)
+				: AssignPartialClipGroups(newMatches);
 
 			EmitPartialClipAssignments(videos, assignments, DuplicateFlags.PartialClip,
 				(source, clip, sim, offsetSec) => Logger.Instance.Info(
@@ -2277,17 +2599,19 @@ namespace VDF.Core {
 		/// compares it at sub-second offsets against the source fingerprints already in the database (#935).
 		/// Storing finer fingerprints for every file would cost several times the memory and a full audio
 		/// pass over the library, for the few pairs that need them. Changes nothing on the entries: a clip
-		/// that cannot be read now keeps the fingerprint it has.
+		/// that cannot be read now keeps the fingerprint it has. Also returns the pairs that got no second
+		/// look (unreadable clip, Stop): the pair cache must not take those for "compared, no match".
 		/// </summary>
-		List<(int sourceIdx, int clipIdx, float sim, double offsetSec)> RecheckNearMisses(
+		(List<(int sourceIdx, int clipIdx, float sim, double offsetSec)> Found, List<(int sourceIdx, int clipIdx)> Open) RecheckNearMisses(
 			List<FileEntry> videos, IReadOnlyCollection<(int sourceIdx, int clipIdx)> nearMisses, float simThreshold) {
 			var found = new ConcurrentBag<(int sourceIdx, int clipIdx, float sim, double offsetSec)>();
+			var checkedPairs = new ConcurrentBag<(int sourceIdx, int clipIdx)>();
 			// AudioFingerprintError next to a usable fingerprint: this very read took the process down
 			// before (crash journal), so it must not be repeated.
 			var clips = nearMisses.Where(m => !videos[m.clipIdx].Flags.Has(EntryFlags.AudioFingerprintError))
 				.GroupBy(m => m.clipIdx, m => m.sourceIdx).OrderBy(g => g.Key).ToList();
 			if (clips.Count == 0 || cancelationTokenSource.IsCancellationRequested)
-				return new();
+				return (new(), nearMisses.ToList());
 
 			Logger.Instance.Info($"Partial clip detection: {nearMisses.Count} pair(s) just below the threshold, reading the audio of {clips.Count} clip(s) again to compare them at sub-second offsets...");
 			InitProgress(clips.Count, T("Scan.Stage.PartialNearMiss"));
@@ -2310,10 +2634,16 @@ namespace VDF.Core {
 						ScanCrashJournal.End();
 					}
 					if (shifted != null) {
+						// A read cut short (a share that drops) still returns the blocks it got; only one about
+						// as long as the stored fingerprint settles the clip. The shift and the block left out
+						// at the end cost up to two.
+						bool complete = shifted.All(fingerprint => fingerprint.Length >= clip.AudioFingerprint!.Length - 2);
 						foreach (int sourceIdx in sources) {
 							var (sim, offsetSec) = CompareShiftedFingerprints(shifted, videos[sourceIdx].AudioFingerprint!, simThreshold);
 							if (sim >= simThreshold)
 								found.Add((sourceIdx, sources.Key, sim, offsetSec));
+							if (complete)
+								checkedPairs.Add((sourceIdx, sources.Key));
 						}
 					}
 					IncrementProgress(Path.GetFileName(clip.Path));
@@ -2321,7 +2651,7 @@ namespace VDF.Core {
 			}
 			catch (OperationCanceledException) { }
 			Logger.Instance.Info($"Partial clip detection: {found.Count} of these pair(s) match at a sub-second offset.");
-			return found.ToList();
+			return (found.ToList(), nearMisses.Except(checkedPairs).ToList());
 		}
 
 		/// <summary>
@@ -2342,19 +2672,126 @@ namespace VDF.Core {
 			return (bestSim, bestOffset);
 		}
 
-		/// <summary>Paths already covered by earlier passes' duplicate groups.</summary>
-		HashSet<string> BuildAlreadyGroupedPathSet() =>
-			new(Duplicates.Select(d => d.Path),
-				CoreUtils.IsWindows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+		static StringComparer PathComparer => CoreUtils.IsWindows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+
+		/// <summary>
+		/// Leaves one file of every group an earlier pass formed and drops the group's other
+		/// files: they hold the same footage, so comparing one tells about all of them. Leaving
+		/// all of them out made a copy with an added intro unfindable as soon as its original had
+		/// an ordinary copy too (#975). Expects <paramref name="eligible"/> sorted longest first
+		/// and keeps the longest, so that a file the pass cannot use never stands for its group.
+		/// </summary>
+		internal List<FileEntry> KeepOneFilePerGroup(IEnumerable<FileEntry> eligible) {
+			var groupOf = GroupIdsByPath();
+			var kept = new Dictionary<Guid, List<FileEntry>>();
+			var result = new List<FileEntry>();
+			foreach (FileEntry entry in eligible) {
+				if (groupOf.TryGetValue(entry.Path, out Guid groupId)) {
+					if (!kept.TryGetValue(groupId, out var keptOfGroup))
+						kept[groupId] = keptOfGroup = new List<FileEntry>();
+					// "Different folders only": the kept file may share its folder with the clip while
+					// another copy does not, so one file per folder has to stay.
+					else if (Settings.FolderMatchMode != FolderMatchMode.DifferentFolderOnly ||
+							keptOfGroup.Any(k => !PassesFolderMatchGate(k, entry)))
+						continue;
+					keptOfGroup.Add(entry);
+				}
+				result.Add(entry);
+			}
+			return result;
+		}
+
+		Dictionary<string, Guid> GroupIdsByPath() {
+			var groupOf = new Dictionary<string, Guid>(PathComparer);
+			foreach (DuplicateItem item in Duplicates)
+				groupOf.TryAdd(item.Path, item.GroupId);
+			return groupOf;
+		}
+
+		/// <summary>
+		/// Drops matches that tell nothing new: both files are in one group already, or they are
+		/// hard links of each other and those are excluded. Applied to the finished matches
+		/// rather than to the pairs, because the pair cache must not depend on the groups.
+		/// </summary>
+		internal List<(int sourceIdx, int clipIdx, float sim, double offsetSec)> DropKnownPairs(
+			List<FileEntry> videos, IEnumerable<(int sourceIdx, int clipIdx, float sim, double offsetSec)> matches) {
+			var groupOf = GroupIdsByPath();
+			return matches.Where(m => {
+				FileEntry source = videos[m.sourceIdx], clip = videos[m.clipIdx];
+				if (groupOf.TryGetValue(source.Path, out Guid a) && groupOf.TryGetValue(clip.Path, out Guid b) && a == b)
+					return false;
+				return !(Settings.ExcludeHardLinks &&
+					source.FileSize == clip.FileSize &&
+					source.mediaInfo?.Duration == clip.mediaInfo?.Duration &&
+					HardLinkUtils.AreSameFile(source.Path, clip.Path));
+			}).ToList();
+		}
+
+		/// <summary>
+		/// Each source row's expected cost in the audio partial pass, for the time-remaining
+		/// estimate. Rows are far from equal: sorted longest first, the first sources slide the
+		/// most and longest clips, the last ones almost none, so counting rows made the estimate
+		/// far too high early on. A pair costs about (source blocks − clip blocks + 1) × clip blocks
+		/// (offsets × blocks per offset); the candidates of a row are a contiguous run of the
+		/// duration-sorted list (the duration-ratio window of CollectPartialMatchCandidates), so
+		/// prefix sums give each row's total without visiting its pairs. Pairs the cache answers
+		/// (both videos covered) cost next to nothing and are left out. The folder gate and the
+		/// block-length prefilter are ignored: this only steers an estimate.
+		/// </summary>
+		internal static long[] EstimatePartialRowWork(List<FileEntry> videos, double minRatio, Func<int, bool> isCovered) {
+			int n = videos.Count;
+			var seconds = new double[n];
+			// Prefix sums of L and L² over all videos and over the ones the cache doesn't cover.
+			var sumL = new double[n + 1];
+			var sumL2 = new double[n + 1];
+			var sumLOpen = new double[n + 1];
+			var sumL2Open = new double[n + 1];
+			for (int k = 0; k < n; k++) {
+				seconds[k] = (videos[k].mediaInfo?.Duration ?? TimeSpan.Zero).TotalSeconds;
+				double len = videos[k].AudioFingerprint?.Length ?? 0;
+				bool open = !isCovered(k);
+				sumL[k + 1] = sumL[k] + len;
+				sumL2[k + 1] = sumL2[k] + len * len;
+				sumLOpen[k + 1] = sumLOpen[k] + (open ? len : 0);
+				sumL2Open[k + 1] = sumL2Open[k] + (open ? len * len : 0);
+			}
+			// First index after `from` whose duration is below `limit` (durations are sorted descending).
+			int FirstBelow(int from, double limit) {
+				int lo = from, hi = n;
+				while (lo < hi) {
+					int mid = (lo + hi) >>> 1;
+					if (seconds[mid] < limit) hi = mid; else lo = mid + 1;
+				}
+				return lo;
+			}
+			var work = new long[n];
+			for (int i = 0; i < n - 1; i++) {
+				if (seconds[i] < 1.0)
+					continue;
+				int start = i + 1;
+				int end = FirstBelow(start, minRatio * seconds[i]);
+				if (end <= start)
+					continue;
+				bool covered = isCovered(i);
+				double l = videos[i].AudioFingerprint?.Length ?? 0;
+				double sL = covered ? sumLOpen[end] - sumLOpen[start] : sumL[end] - sumL[start];
+				double sL2 = covered ? sumL2Open[end] - sumL2Open[start] : sumL2[end] - sumL2[start];
+				// Scaled down: only ratios matter, and unscaled totals of a huge library could overflow a long.
+				work[i] = (long)(Math.Max(0, (l + 1) * sL - sL2) / 1024);
+			}
+			return work;
+		}
 
 		/// <summary>
 		/// The candidate pair loop both partial passes (audio fingerprint and visual/AI)
 		/// share: an upper-triangular parallel sweep over duration-descending videos with
-		/// the common duration prefilters — the clip must be shorter than 95% of the
-		/// source (near-full-length pairs belong to the visual duplicate scan) and at
-		/// least <see cref="Settings.PartialClipMinRatio"/> of it. The list is sorted by
+		/// the common duration prefilter — the clip must be at least
+		/// <see cref="Settings.PartialClipMinRatio"/> of the source. The list is sorted by
 		/// duration descending, so the ratio only shrinks as j grows: once below the
 		/// minimum nothing further in the row can qualify.
+		/// There is no upper limit: pairs above 95% used to be left to the visual duplicate
+		/// scan, but that one compares the same relative positions, so a copy shifted by a
+		/// short intro was found by neither (#975).
 		/// Progress counts a source as done only once its whole row of pairs has been
 		/// checked (counting at the loop head reported work that had not happened yet).
 		/// <paramref name="pairPrefilter"/> runs before a pair counts as checked;
@@ -2364,7 +2801,8 @@ namespace VDF.Core {
 			CollectPartialMatchCandidates(
 				List<FileEntry> videos,
 				Func<int, int, bool>? pairPrefilter,
-				Func<int, int, (float sim, double offsetSec)?> tryMatchPair) {
+				Func<int, int, (float sim, double offsetSec)?> tryMatchPair,
+				Func<int, long>? rowWork = null) {
 			var matches = new ConcurrentBag<(int sourceIdx, int clipIdx, float sim, double offsetSec)>();
 			long pairsChecked = 0; // long: 162k videos are ~13 billion pairs - an int wrapped negative in the summary log (#865)
 			try {
@@ -2383,7 +2821,6 @@ namespace VDF.Core {
 								if (cancelationTokenSource.IsCancellationRequested) break;
 								double clipSec = (videos[j].mediaInfo?.Duration ?? TimeSpan.Zero).TotalSeconds;
 								double ratio = clipSec / sourceSec;
-								if (ratio >= 0.95) continue;
 								if (ratio < Settings.PartialClipMinRatio) break;
 								// Centrally, so the audio AND the AI partial pass honor it (#870).
 								if (!PassesFolderMatchGate(videos[i], videos[j])) continue;
@@ -2393,7 +2830,7 @@ namespace VDF.Core {
 									matches.Add((i, j, match.sim, match.offsetSec));
 							}
 						}
-						IncrementProgress(Path.GetFileName(videos[i].Path));
+						IncrementProgress(Path.GetFileName(videos[i].Path), rowWork?.Invoke(i) ?? 0);
 					});
 			}
 			catch (OperationCanceledException) { }
@@ -2401,29 +2838,123 @@ namespace VDF.Core {
 		}
 
 		/// <summary>
-		/// Adds the verified clip→source assignments to <see cref="Duplicates"/>: one
-		/// shared group per source (added once, difference 0) plus each clip flagged
-		/// with <paramref name="clipFlags"/> and its matched offset.
+		/// The visual check with its results kept between scans (<see cref="PartialClipVisualCache"/>):
+		/// a pair whose similarity is stored for the current decoding path is answered without
+		/// decoding; one that is decoded is stored when the result is reusable.
 		/// </summary>
-		void EmitPartialClipAssignments(
+		List<(int sourceIdx, int clipIdx, float sim, double offsetSec, Guid groupId)> AssignAndVerifyPartialClipsCached(
+			List<FileEntry> videos, PartialClipCache.Identity[] audioIdentities,
+			IEnumerable<(int sourceIdx, int clipIdx, float sim, double offsetSec)> matches) {
+			if (!matches.Any())
+				return AssignPartialClipGroups(matches); // nothing to check: skip asking FFmpeg for its version
+			string? build = GrayFrameDecoderBuild();
+			if (build == null) {
+				// Keying on a placeholder would not match the stored key, so the final save would
+				// overwrite a good cache with one for "unavailable".
+				Logger.Instance.Info("Partial clip detection: visual check cache not used (FFmpeg's version could not be read), and the cache file is left as it is.");
+				return AssignAndVerifyPartialClips(videos, matches, (source, clip, offsetSec, clipFrames) => {
+					bool pass = VerifyPartialClipVisually(source, clip, offsetSec, out float visualSim, clipFrames);
+					return (pass, visualSim);
+				});
+			}
+			string file = PartialClipVisualCache.FilePath;
+			var key = new PartialClipVisualCache.SettingsKey(Settings.UsePHashing, build);
+			var identities = PartialClipVisualCache.BuildIdentities(videos, audioIdentities);
+			var indexOf = new Dictionary<FileEntry, int>(videos.Count, ReferenceEqualityComparer.Instance);
+			for (int i = 0; i < videos.Count; i++)
+				indexOf[videos[i]] = i;
+			var cache = PartialClipVisualCache.Load(file, key, out string status);
+			// The visual check can run for an hour on a cold cache; a crash must not lose it (#865).
+			var checkpoint = new PeriodicCheckpoint(TimeSpan.FromMinutes(Settings.DatabaseCheckpointIntervalMinutes));
+			long asked = 0, reused = 0;
+
+			var assignments = AssignAndVerifyPartialClips(videos, matches, (source, clip, offsetSec, clipFrames) => {
+				Interlocked.Increment(ref asked);
+				var pair = new PartialClipVisualCache.PairKey(identities[indexOf[source]], identities[indexOf[clip]], offsetSec, CurrentGrayFrameSource());
+				if (cache.TryGet(pair, out float cachedSim)) {
+					Interlocked.Increment(ref reused);
+					return (cachedSim >= Settings.PartialClipVisualThreshold, cachedSim);
+				}
+				bool pass = VerifyPartialClipVisually(source, clip, offsetSec, out float visualSim, out var decodedBy, clipFrames);
+				if (decodedBy is { } path) {
+					cache.Put(pair with { Decoder = path }, visualSim);
+					checkpoint.TryRun(() => cache.Save(file, key, keepOnly: null));
+				}
+				return (pass, visualSim);
+			});
+
+			var currentByPath = new Dictionary<string, PartialClipVisualCache.Identity>(
+				CoreUtils.IsWindows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+			foreach (var id in identities)
+				currentByPath.TryAdd(id.Audio.Path, id);
+			// Also after a cancel: every stored result is complete on its own.
+			cache.Save(file, key, AllDatabasePaths(), currentByPath);
+			Logger.Instance.Info(status == "loaded"
+				? $"Partial clip detection: visual check reused {reused} of {asked} pair result(s) from its cache, decoded {asked - reused}."
+				: $"Partial clip detection: visual check cache not used ({status}).");
+			return assignments;
+		}
+
+		/// <summary>
+		/// Adds the verified clip→source assignments to <see cref="Duplicates"/>: a source and
+		/// its clips share one group, each clip flagged with <paramref name="clipFlags"/> and
+		/// where it starts in the group's longest video. A file that is in a group already brings
+		/// that group along instead of being listed a second time: two groups holding the same
+		/// file could each keep "the other" copy and lose both.
+		/// </summary>
+		internal void EmitPartialClipAssignments(
 			List<FileEntry> videos,
 			List<(int sourceIdx, int clipIdx, float sim, double offsetSec, Guid groupId)> assignments,
 			DuplicateFlags clipFlags,
 			Action<FileEntry, FileEntry, float, double> logMatch) {
-			var addedSources = new HashSet<int>();
-			foreach (var (si, ci, sim, offsetSec, groupId) in assignments) {
+			var itemOf = new Dictionary<string, DuplicateItem>(PathComparer);
+			var groupMembers = new Dictionary<Guid, List<DuplicateItem>>();
+			void Register(DuplicateItem item) {
+				itemOf.TryAdd(item.Path, item);
+				if (!groupMembers.TryGetValue(item.GroupId, out var members))
+					groupMembers[item.GroupId] = members = new List<DuplicateItem>();
+				members.Add(item);
+			}
+			foreach (DuplicateItem item in Duplicates)
+				Register(item);
+
+			foreach (var (si, ci, sim, offsetSec, newGroupId) in assignments) {
 				FileEntry source = videos[si];
 				FileEntry clip = videos[ci];
 
 				if (Settings.ExtendedFFToolsLogging)
 					logMatch(source, clip, sim, offsetSec);
 
-				if (addedSources.Add(si))
-					Duplicates.Add(new DuplicateItem(source, 0f, groupId, DuplicateFlags.None));
+				itemOf.TryGetValue(clip.Path, out DuplicateItem? clipItem);
+				if (!itemOf.TryGetValue(source.Path, out DuplicateItem? sourceItem)) {
+					sourceItem = new DuplicateItem(source, 0f, newGroupId, DuplicateFlags.None);
+					Duplicates.Add(sourceItem);
+					Register(sourceItem);
+				}
+				TimeSpan clipStart = sourceItem.PartialClipOffset + TimeSpan.FromSeconds(offsetSec);
 
-				Duplicates.Add(new DuplicateItem(clip, 1f - sim, groupId, clipFlags) {
-					PartialClipOffset = TimeSpan.FromSeconds(offsetSec)
-				});
+				if (clipItem == null) {
+					clipItem = new DuplicateItem(clip, 1f - sim, sourceItem.GroupId, clipFlags) { PartialClipOffset = clipStart };
+					Duplicates.Add(clipItem);
+					Register(clipItem);
+					continue;
+				}
+				if (clipItem.GroupId == sourceItem.GroupId)
+					continue;
+
+				// The clip's whole group moves in. Its files hold the same footage as the clip, so
+				// they are clips of the source just as well, shifted by the same amount, and none
+				// of them resembles the source more than the match that brought them here.
+				TimeSpan shift = clipStart - clipItem.PartialClipOffset;
+				groupMembers.Remove(clipItem.GroupId, out var moving);
+				clipItem.Flags |= clipFlags;
+				foreach (DuplicateItem item in moving!) {
+					item.GroupId = sourceItem.GroupId;
+					item.Flags |= DuplicateFlags.PartialClip;
+					item.PartialClipOffset = item.PartialClipOffset + shift is var start && start > TimeSpan.Zero ? start : TimeSpan.Zero;
+					item.Similarity = Math.Min(item.Similarity, sim * 100);
+					groupMembers[sourceItem.GroupId].Add(item);
+				}
 			}
 		}
 
@@ -2434,95 +2965,112 @@ namespace VDF.Core {
 		/// failed the visual check, even with a correct source further down its candidate list;
 		/// lowering the audio threshold made that more likely, since more wrong long sources
 		/// come first (#925). Verifying every candidate up front would decode frames for all of
-		/// them (17k candidates in that report, 5 survived), so this only verifies what the
-		/// assignment actually picks and repeats with the rejected pairs removed until every
-		/// assigned pair has passed. Each round rejects at least one pair, so it ends.
+		/// them (17k candidates in that report, 5 survived), so the gate walks each clip's
+		/// candidates in source order and stops at the first that passes. A clip's final source
+		/// depends only on its own candidates, so one pass over the clips gives the same result
+		/// as assigning and re-verifying in rounds, without the long thinly-parallel tail of
+		/// rounds that each had only the previous round's rejects left to do. The assignment and
+		/// group ids are then built once from the pairs that passed.
 		/// </summary>
 		internal List<(int sourceIdx, int clipIdx, float sim, double offsetSec, Guid groupId)> AssignAndVerifyPartialClips(
 			List<FileEntry> videos,
 			IEnumerable<(int sourceIdx, int clipIdx, float sim, double offsetSec)> matches,
-			Func<FileEntry, FileEntry, double, (bool pass, float visualSim)> verify) {
-			var candidates = matches.ToList();
-			var passed = new HashSet<(int, int)>();
-			var rejected = new HashSet<(int, int)>();
-			for (int round = 1; ; round++) {
-				var assignments = AssignPartialClipGroups(candidates.Where(m => !rejected.Contains((m.sourceIdx, m.clipIdx))));
-				var unverified = assignments.Where(a => !passed.Contains((a.sourceIdx, a.clipIdx))).ToList();
-				if (unverified.Count == 0)
-					return assignments;
-				if (round > 1)
-					Logger.Instance.Info($"Partial clip detection: {unverified.Count} clip(s) reassigned to their next candidate source, verifying again (round {round})");
+			Func<FileEntry, FileEntry, double, PartialClipFrameCache, (bool pass, float visualSim)> verify) =>
+			AssignPartialClipGroups(RunPartialClipVisualGate(videos, matches.ToList(), verify));
 
-				var kept = RunPartialClipVisualGate(videos, unverified, verify);
-				if (cancelationTokenSource.IsCancellationRequested) {
-					foreach (var a in kept)
-						passed.Add((a.sourceIdx, a.clipIdx));
-					return assignments.Where(a => passed.Contains((a.sourceIdx, a.clipIdx))).ToList();
-				}
-				var keptPairs = kept.Select(a => (a.sourceIdx, a.clipIdx)).ToHashSet();
-				foreach (var a in unverified) {
-					if (keptPairs.Contains((a.sourceIdx, a.clipIdx)))
-						passed.Add((a.sourceIdx, a.clipIdx));
-					else
-						rejected.Add((a.sourceIdx, a.clipIdx));
-				}
-			}
+		/// <summary>
+		/// The clip's decoded gray frames for one sample-time list, reused across the candidate
+		/// sources of a single clip (they usually sample the same times). Used by one worker at
+		/// a time, so it needs no locking.
+		/// </summary>
+		internal sealed class PartialClipFrameCache {
+			internal List<double>? Times;
+			internal byte[]?[]? Frames;
+			internal FfmpegEngine.GrayFrameSource DecodedBy;
 		}
 
 		/// <summary>
-		/// Runs <paramref name="verify"/> over every candidate assignment and returns the ones that
-		/// pass, ordered deterministically. Its own progress phase: the gate decodes frames off disk
-		/// and can outlast the audio pass that produced the assignments, so leaving it silent left
-		/// the UI showing that pass's completed counters for minutes on end (#831).
+		/// Decodes gray frames; replaceable so tests can count decodes without FFmpeg.
+		/// </summary>
+		internal GrayFrameDecoder DecodeGrayFrames { get; set; } = FfmpegEngine.GetGrayFrames;
+
+		internal delegate byte[]?[] GrayFrameDecoder(string path, IReadOnlyList<double> positionsSeconds, bool extendedLogging, out FfmpegEngine.GrayFrameSource decodedBy);
+
+		/// <summary>
+		/// The decoding path a decode would take now, and the FFmpeg build (null when it cannot be
+		/// identified); replaceable for tests.
+		/// </summary>
+		internal Func<FfmpegEngine.GrayFrameSource> CurrentGrayFrameSource { get; set; } = () => FfmpegEngine.CurrentGrayFrameSource;
+		internal Func<string?> GrayFrameDecoderBuild { get; set; } = FfmpegEngine.GrayFrameDecoderBuild;
+
+		/// <summary>
+		/// For every clip, verifies its candidate sources in ascending source order until one
+		/// passes, and returns the passing pairs ordered deterministically. Its own progress
+		/// phase (counting clips): the gate decodes frames off disk and can outlast the audio
+		/// pass that produced the candidates, so leaving it silent left the UI showing that
+		/// pass's completed counters for minutes on end (#831).
 		/// <paramref name="verify"/> is injected so tests can drive the phase without FFmpeg.
 		/// </summary>
-		internal List<(int sourceIdx, int clipIdx, float sim, double offsetSec, Guid groupId)> RunPartialClipVisualGate(
+		internal List<(int sourceIdx, int clipIdx, float sim, double offsetSec)> RunPartialClipVisualGate(
 			List<FileEntry> videos,
-			List<(int sourceIdx, int clipIdx, float sim, double offsetSec, Guid groupId)> assignments,
-			Func<FileEntry, FileEntry, double, (bool pass, float visualSim)> verify) {
+			List<(int sourceIdx, int clipIdx, float sim, double offsetSec)> candidates,
+			Func<FileEntry, FileEntry, double, PartialClipFrameCache, (bool pass, float visualSim)> verify,
+			bool aiPass = false) {
 
-			InitProgress(assignments.Count, T("Scan.Stage.PartialVisualVerify"));
+			string name = aiPass ? "AI partial detection" : "Partial clip detection";
+			var byClip = candidates
+				.GroupBy(m => m.clipIdx)
+				.Select(g => g.OrderBy(m => m.sourceIdx).ToList())
+				.ToList();
+			InitProgress(byClip.Count, T(aiPass ? "Scan.Stage.AiPartialVerify" : "Scan.Stage.PartialVisualVerify"));
 
-			int beforeCount = assignments.Count;
+			int pairsVerified = 0;
 			int dropped = 0;
-			var verified = new ConcurrentBag<(int, int, float, double, Guid)>();
+			var verified = new ConcurrentBag<(int, int, float, double)>();
 			try {
 				// Storage-tuned degree, NOT MatchingParallelDegree: unlike the audio
 				// fingerprint pass above (pure CPU over in-memory fingerprints), the visual
 				// gate decodes frames live off disk via GetGrayFrames, so it must respect the
 				// media-read cap that HDD users lower to avoid seek-thrash.
-				Parallel.ForEach(assignments, new ParallelOptions {
+				Parallel.ForEach(byClip, new ParallelOptions {
 					CancellationToken = cancelationTokenSource.Token,
 					MaxDegreeOfParallelism = ParallelDegree
-				}, a => {
-					if (!pauseTokenSource.TryWaitWhilePaused(cancelationTokenSource.Token))
-						return; // canceled while paused — the loop's token ends the remaining iterations
+				}, clipCandidates => {
+					var clip = videos[clipCandidates[0].clipIdx];
+					var frames = new PartialClipFrameCache();
+					foreach (var a in clipCandidates) {
+						if (!pauseTokenSource.TryWaitWhilePaused(cancelationTokenSource.Token)
+							|| cancelationTokenSource.IsCancellationRequested)
+							return; // canceled: the clip is unfinished, so it contributes no pass
 
-					// Files whose frame decoding previously failed - or took the whole process
-					// down (#863: quarantined via the crash journal) - must not be decoded
-					// again. Keep the assignment: exactly like the no-frames case inside
-					// VerifyPartialClipVisually, the audio match alone decides.
-					if (PartialVerifyDecodeBlocked(videos[a.sourceIdx], videos[a.clipIdx])) {
-						verified.Add(a);
-						IncrementProgress(System.IO.Path.GetFileName(videos[a.clipIdx].Path));
-						return;
-					}
+						var source = videos[a.sourceIdx];
+						// Files whose frame decoding previously failed - or took the whole process
+						// down (#863: quarantined via the crash journal) - must not be decoded
+						// again. Keep the assignment: exactly like the no-frames case inside
+						// VerifyPartialClipVisually, the audio match alone decides. The AI pass has no
+						// audio to fall back on, and decodes in a process of its own that cannot
+						// take VDF down.
+						if (!aiPass && PartialVerifyDecodeBlocked(source, clip)) {
+							verified.Add(a);
+							break;
+						}
 
-					var (pass, visualSim) = verify(videos[a.sourceIdx], videos[a.clipIdx], a.offsetSec);
-					if (pass) {
-						verified.Add(a);
-					}
-					else {
+						Interlocked.Increment(ref pairsVerified);
+						var (pass, visualSim) = verify(source, clip, a.offsetSec, frames);
+						if (pass) {
+							verified.Add(a);
+							break;
+						}
 						Interlocked.Increment(ref dropped);
-						if (Settings.ExtendedFFToolsLogging)
-							Logger.Instance.Info($"[Partial] Visual gate dropped '{System.IO.Path.GetFileName(videos[a.clipIdx].Path)}' in '{System.IO.Path.GetFileName(videos[a.sourceIdx].Path)}': visualSim={visualSim:P1} (threshold {Settings.PartialClipVisualThreshold:P0})");
+						if (Settings.ExtendedFFToolsLogging && !aiPass)
+							Logger.Instance.Info($"[Partial] Visual gate dropped {System.IO.Path.GetFileName(clip.Path)} in {System.IO.Path.GetFileName(source.Path)}: visualSim={visualSim:P1} (threshold {Settings.PartialClipVisualThreshold:P0})");
 					}
-					IncrementProgress(System.IO.Path.GetFileName(videos[a.clipIdx].Path));
+					IncrementProgress(System.IO.Path.GetFileName(clip.Path));
 				});
 			}
 			catch (OperationCanceledException) { }
 			var kept = verified.OrderBy(a => a.Item1).ThenBy(a => a.Item2).ToList();
-			Logger.Instance.Info($"Partial clip detection: visual gate kept {kept.Count}/{beforeCount} assignment(s), dropped {dropped}");
+			Logger.Instance.Info($"{name}: visual gate checked {byClip.Count} clip(s), verified {pairsVerified} pair(s), kept {kept.Count}, dropped {dropped}");
 			return kept;
 		}
 
@@ -2559,9 +3107,19 @@ namespace VDF.Core {
 		/// when the average similarity meets <see cref="Settings.PartialClipVisualThreshold"/>,
 		/// or when no frames could be sampled (in which case audio alone decides). Uses pHash
 		/// when <see cref="Settings.UsePHashing"/> is enabled, otherwise grayscale percent diff.
+		/// <paramref name="clipFrames"/> lets a caller checking one clip against several sources
+		/// decode the clip's frames once: they are reused while the sample times match.
 		/// </summary>
-		internal bool VerifyPartialClipVisually(FileEntry source, FileEntry clip, double offsetSec, out float visualSim) {
+		internal bool VerifyPartialClipVisually(FileEntry source, FileEntry clip, double offsetSec, out float visualSim, PartialClipFrameCache? clipFrames = null) =>
+			VerifyPartialClipVisually(source, clip, offsetSec, out visualSim, out _, clipFrames);
+
+		/// <param name="decodedBy">Set when <paramref name="visualSim"/> depends on nothing but the
+		/// two files, the offset and the decoding path: every sampled frame was decoded on both
+		/// sides, all on that one path. Null otherwise, and then the result must not be reused.</param>
+		internal bool VerifyPartialClipVisually(FileEntry source, FileEntry clip, double offsetSec, out float visualSim,
+			out FfmpegEngine.GrayFrameSource? decodedBy, PartialClipFrameCache? clipFrames = null) {
 			visualSim = 0f;
+			decodedBy = null;
 			double sourceSec = (source.mediaInfo?.Duration ?? TimeSpan.Zero).TotalSeconds;
 			double clipSec = (clip.mediaInfo?.Duration ?? TimeSpan.Zero).TotalSeconds;
 			if (sourceSec <= 0 || clipSec <= 0) return true;
@@ -2586,15 +3144,28 @@ namespace VDF.Core {
 			// the next scan quarantines the file that was in flight instead of dying on it
 			// again. Same mechanism as the sampling phase (#861).
 			ScanCrashJournal.Begin(ScanCrashJournal.PhasePartialVerify, source.Path);
-			byte[]?[] srcFrames = FfmpegEngine.GetGrayFrames(source.Path, srcSampleTimes, Settings.ExtendedFFToolsLogging);
+			byte[]?[] srcFrames = DecodeGrayFrames(source.Path, srcSampleTimes, Settings.ExtendedFFToolsLogging, out var srcDecodedBy);
 			ScanCrashJournal.End();
-			ScanCrashJournal.Begin(ScanCrashJournal.PhasePartialVerify, clip.Path);
-			byte[]?[] clipFrames = FfmpegEngine.GetGrayFrames(clip.Path, clipSampleTimes, Settings.ExtendedFFToolsLogging);
-			ScanCrashJournal.End();
+			byte[]?[] clipDecoded;
+			FfmpegEngine.GrayFrameSource clipDecodedBy;
+			if (clipFrames?.Frames != null && clipFrames.Times!.SequenceEqual(clipSampleTimes)) {
+				clipDecoded = clipFrames.Frames;
+				clipDecodedBy = clipFrames.DecodedBy;
+			}
+			else {
+				ScanCrashJournal.Begin(ScanCrashJournal.PhasePartialVerify, clip.Path);
+				clipDecoded = DecodeGrayFrames(clip.Path, clipSampleTimes, Settings.ExtendedFFToolsLogging, out clipDecodedBy);
+				ScanCrashJournal.End();
+				if (clipFrames != null) {
+					clipFrames.Times = clipSampleTimes;
+					clipFrames.Frames = clipDecoded;
+					clipFrames.DecodedBy = clipDecodedBy;
+				}
+			}
 
 			for (int i = 0; i < srcSampleTimes.Count; i++) {
 				byte[]? srcFrame = srcFrames[i];
-				byte[]? clipFrame = clipFrames[i];
+				byte[]? clipFrame = clipDecoded[i];
 				if (srcFrame == null || clipFrame == null) continue;
 
 				float pairSim;
@@ -2613,6 +3184,8 @@ namespace VDF.Core {
 
 			if (comparisons == 0) return true;
 			visualSim = simSum / comparisons;
+			if (comparisons == srcSampleTimes.Count && srcDecodedBy == clipDecodedBy && srcDecodedBy != FfmpegEngine.GrayFrameSource.Mixed)
+				decodedBy = srcDecodedBy;
 			return visualSim >= threshold;
 		}
 
@@ -2650,6 +3223,9 @@ namespace VDF.Core {
 		/// </summary>
 		/// <param name="minSim">Minimum similarity the caller cares about (e.g. the user threshold).
 		/// Offsets that cannot reach this value are skipped via early exit.</param>
+		// Changing this, the pair prefilters in ScanForPartialDuplicates / CollectPartialMatchCandidates,
+		// PartialClipNearMissSimilarity or the near-miss comparison (CompareShiftedFingerprints)
+		// changes the results PartialClipCache stores: bump PartialClipCache.FormatVersion.
 		internal static (float similarity, int offsetBlocks) SlidingWindowCompare(uint[] shorter, uint[] longer, float minSim = 0f) {
 			int lenS = shorter.Length;
 			int lenL = longer.Length;
@@ -2691,8 +3267,29 @@ namespace VDF.Core {
 			int totalBits = 0;
 			int k = 0;
 
+			// --- ARM64 NEON path (32 × uint per iteration) ---
+			// Counts bits per byte in vector registers and reduces once per 32 blocks: moving each
+			// 64-bit lane out to a general register for PopCount made the partial-clip pass about
+			// 3.4x slower on Apple Silicon. Eight byte-wise counts sum to at most 64 per lane, so
+			// nothing overflows. The budget check runs less often, which can't change the result:
+			// the total only grows, and callers only test it against the budget.
+			if (AdvSimd.Arm64.IsSupported && len >= 32) {
+				ref uint aRef = ref MemoryMarshal.GetArrayDataReference(a);
+				ref uint bRef = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(b), offset);
+
+				for (; k + 32 <= len; k += 32) {
+					var s0 = XorPopCount(ref aRef, ref bRef, (nuint)k) + XorPopCount(ref aRef, ref bRef, (nuint)k + 4)
+						   + XorPopCount(ref aRef, ref bRef, (nuint)k + 8) + XorPopCount(ref aRef, ref bRef, (nuint)k + 12);
+					var s1 = XorPopCount(ref aRef, ref bRef, (nuint)k + 16) + XorPopCount(ref aRef, ref bRef, (nuint)k + 20)
+						   + XorPopCount(ref aRef, ref bRef, (nuint)k + 24) + XorPopCount(ref aRef, ref bRef, (nuint)k + 28);
+					totalBits += AdvSimd.Arm64.AddAcrossWidening(s0 + s1).ToScalar();
+					if (totalBits > maxAllowedBits) return totalBits;
+				}
+				for (; k + 4 <= len; k += 4)
+					totalBits += AdvSimd.Arm64.AddAcross(XorPopCount(ref aRef, ref bRef, (nuint)k)).ToScalar();
+			}
 			// --- Vector256 path (8 × uint per iteration) ---
-			if (Vector256.IsHardwareAccelerated && len >= 8) {
+			else if (Vector256.IsHardwareAccelerated && len >= 8) {
 				ref uint aRef = ref MemoryMarshal.GetArrayDataReference(a);
 				ref uint bRef = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(b), offset);
 
@@ -2735,6 +3332,10 @@ namespace VDF.Core {
 
 			return totalBits;
 		}
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		static Vector128<byte> XorPopCount(ref uint a, ref uint b, nuint k) =>
+			AdvSimd.PopCount((Vector128.LoadUnsafe(ref a, k) ^ Vector128.LoadUnsafe(ref b, k)).AsByte());
 
 		/// <summary>
 		/// Ceiling for one group's pairwise similarity matrix in <see cref="SplitDaisyChainGroups"/>;
@@ -2806,13 +3407,29 @@ namespace VDF.Core {
 					if (n >= 1000)
 						Logger.Instance.Info($"Daisy-chain validation: checking a group of {n:N0} items ({(long)n * (n - 1) / 2:N0} pairs, {PairBitMatrix.EstimateBytes(n) / (1024 * 1024):N0} MB pair matrix)");
 
+					// A worker fills one row (one i) after the other, so remembering the last mirrored
+					// member is enough; mirroring all of a six-figure group would cost as much memory
+					// as its frames.
+					using var lastFlipped = new ThreadLocal<(int Index, FlippedSnapshot Snapshot)>(() => (-1, default));
+					FlippedSnapshot Flipped(int i) {
+						if (lastFlipped.Value.Index != i)
+							lastFlipped.Value = (i, CreateFlippedSnapshot(entries[i]));
+						return lastFlipped.Value.Snapshot;
+					}
+
 					var result = DaisyChainSplitter.Split(
 						n,
-						(i, j) => CheckIfDuplicate(entries[i], null, null, entries[j], out _),
+						(i, j) => CheckIfDuplicate(entries[i], null, null, entries[j], out _) ||
+							(Settings.CompareHorizontallyFlipped && MatchesMirrored(entries[i], Flipped(i), entries[j])),
 						parallelism,
 						daisyChainMatrixBudgetBytes,
 						cancellationToken,
-						onRowDone: () => IncrementProgress(progressPath));
+						onRowDone: () => {
+							IncrementProgress(progressPath);
+							// Per row, not per pair: a row is short, and the pair check is the hot path.
+							// Canceled while paused: the matrix build's own token ends the loop.
+							pauseTokenSource.TryWaitWhilePaused(cancellationToken);
+						});
 
 					if (result.Skipped) {
 						groupsSkipped++;

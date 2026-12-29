@@ -129,16 +129,16 @@ public class DriveScanPlannerTests {
 	[Fact]
 	public void PartitionByDrive_GroupsCaseInsensitivelyAndKeepsStableOrder() {
 		var entries = new[] {
-			Entry(TestPaths.Native(@"D:\videos\a.mp4"), TestPaths.Native(@"D:\videos")),
-			Entry(TestPaths.Native(@"C:\clips\b.mp4"), TestPaths.Native(@"C:\clips")),
-			Entry(TestPaths.Native(@"d:\videos\c.mp4"), TestPaths.Native(@"d:\videos")),
-			Entry(TestPaths.Native(@"C:\other\d.mp4"), TestPaths.Native(@"C:\other")),
+			Entry(TestPaths.Local(@"D:\videos\a.mp4"), TestPaths.Local(@"D:\videos")),
+			Entry(TestPaths.Local(@"C:\clips\b.mp4"), TestPaths.Local(@"C:\clips")),
+			Entry(TestPaths.Local(@"d:\videos\c.mp4"), TestPaths.Local(@"d:\videos")),
+			Entry(TestPaths.Local(@"C:\other\d.mp4"), TestPaths.Local(@"C:\other")),
 		};
-		var groups = DriveScanPlanner.PartitionByDrive(entries, new[] { TestPaths.Native(@"C:\"), TestPaths.Native(@"D:\") });
+		var groups = DriveScanPlanner.PartitionByDrive(entries, new[] { TestPaths.Local(@"C:\"), TestPaths.Local(@"D:\") });
 		Assert.Equal(2, groups.Count);
-		Assert.Equal(TestPaths.Native(@"C:\"), groups[0].Root);
+		Assert.Equal(TestPaths.Local(@"C:\"), groups[0].Root);
 		Assert.Equal(2, groups[0].Entries.Count);
-		Assert.Equal(TestPaths.Native(@"D:\"), groups[1].Root);
+		Assert.Equal(TestPaths.Local(@"D:\"), groups[1].Root);
 		Assert.Equal(2, groups[1].Entries.Count);
 	}
 
@@ -196,10 +196,10 @@ public class DriveScanPlannerTests {
 
 	[Fact]
 	public void Override_WinsAndSkipsTheProbe_KeyAndValueCaseInsensitive() {
-		var groups = new List<DriveScanGroup> { Group(TestPaths.Native(@"D:\"), DriveSpeedClass.Slow) };
+		var groups = new List<DriveScanGroup> { Group(TestPaths.Local(@"D:\"), DriveSpeedClass.Slow) };
 		bool probed = false;
 		DriveScanPlanner.ClassifyGroups(groups,
-			new Dictionary<string, string> { [TestPaths.Native("d:")] = "ssd" },
+			new Dictionary<string, string> { [TestPaths.Local("d:")] = "ssd" },
 			NoNetwork,
 			_ => { probed = true; return 20.0; });
 		Assert.Equal(DriveSpeedClass.Fast, groups[0].SpeedClass);

@@ -61,7 +61,7 @@ namespace VDF.Core.FFTools {
 		}
 		public static int ScanMaxDegreeOfParallelism = -1;
 		const int DefaultJpegQuality = 90;
-		static int NativeDisabledForSession;
+		static int NativeDisabledState;
 		static int VulkanNativeWarningLogged;
 
 		const double SequentialBatchMaxSpanSeconds = 2d;
@@ -572,6 +572,9 @@ namespace VDF.Core.FFTools {
 			NativeGrayByteTiming timing,
 			List<PendingD3D11GrayByteResult> pendingDownloads,
 			List<GrayByteResult> results) {
+			RecordNativeSuccess();
+			if (vsd.DecodedOnGpu)
+				RecordHardwareSuccess();
 			bool isHardwareFrame = VideoStreamDecoder.IsHardwareFrame(frame);
 			if (useD3D11GpuScale && timing.SampledFrames == 0 && !isHardwareFrame)
 				throw new D3D11SoftwareFrameFallbackException((AVPixelFormat)frame.format);
@@ -630,7 +633,7 @@ namespace VDF.Core.FFTools {
 			long queueMs = d3d11GrayByteConcurrencyLease == null ? 0 : queueSw.ElapsedMilliseconds;
 			var openSw = Stopwatch.StartNew();
 				FfmpegLogCapture.Reset();
-				using var vsd = new VideoStreamDecoder(videoFile.Path, hardwareDeviceType);
+				using var vsd = OpenNativeDecoder(videoFile.Path, hardwareDeviceType);
 				ThrowIfTiledHeifRequiresProcess(vsd, videoFile.Path);
 				NativeGrayByteTiming nativeTiming = new() { QueueMs = queueMs, OpenMs = openSw.ElapsedMilliseconds };
 				VideoFrameConverter? converter = null;
@@ -692,11 +695,11 @@ namespace VDF.Core.FFTools {
 				}
 				if (ShouldLogNativeSuccessTiming(extendedLogging))
 					LogNativeBatchTiming(videoFile.Path, GetD3D11GrayByteAdaptiveFamilyKey(videoFile) ?? string.Empty, vsd.IsHardwareDecode, GetEffectiveGrayByteHardwarePolicy(hardwarePolicy, useD3D11GpuScale, nativeTiming), batchMode, requests.Count, nativeTiming, batchSw.ElapsedMilliseconds);
-				if (hardwareDeviceType != AVHWDeviceType.AV_HWDEVICE_TYPE_NONE && vsd.IsHardwareDecode)
-					RecordHardwareDecodeSuccessForCodec(
+				if (hardwareDeviceType != AVHWDeviceType.AV_HWDEVICE_TYPE_NONE && vsd.DecodedOnGpu)
+					RecordNativeHardwareSuccessForCodec(
 						codecName,
 						familyKey);
-				if (useD3D11GpuScale && vsd.IsHardwareDecode) {
+				if (useD3D11GpuScale && vsd.DecodedOnGpu) {
 					long d3d11TotalMs = batchSw.ElapsedMilliseconds;
 					ObserveD3D11GrayByteConcurrency(nativeTiming);
 					ObserveD3D11GrayByteFamily(videoFile, nativeTiming, d3d11TotalMs);
@@ -746,7 +749,7 @@ namespace VDF.Core.FFTools {
 					results.Clear();
 					return TryGetGrayBytesFromVideoNativeBatch(videoFile, positions, maxSamplingDurationSeconds, extendedLogging, results, out failureCategory, out failureHardwareDeviceType, allowD3D11GpuScale: false, forceCpuDecode: true);
 				}
-				if (!forceCpuDecode && hardwareDeviceType != AVHWDeviceType.AV_HWDEVICE_TYPE_NONE && hardwareImplicated) {
+				if (!forceCpuDecode && hardwareDeviceType != AVHWDeviceType.AV_HWDEVICE_TYPE_NONE) {
 					MarkConfiguredHardwareDecodeFailure(failureText);
 					RecordHardwareDecodeFailureForCodec(
 						codecName,
@@ -754,7 +757,13 @@ namespace VDF.Core.FFTools {
 						familyKey);
 					Logger.Instance.Info($"Native FFmpeg graybyte extraction hit a hardware decode failure on '{videoFile.Path}', retrying native batch with CPU decode. hwPolicy={hardwarePolicy}. Staged {results.Count} of {requestedSamples} sample(s). Reason: {NormalizeLogReason(e.Message, 240)}{FormatFfmpegDiagnostics(diagnostics)}");
 					results.Clear();
-					return TryGetGrayBytesFromVideoNativeBatch(videoFile, positions, maxSamplingDurationSeconds, extendedLogging, results, out failureCategory, out failureHardwareDeviceType, allowD3D11GpuScale: false, forceCpuDecode: true, forcedCpuPolicy: "hardware-decode-failure-cpu-retry");
+					bool rescued = TryGetGrayBytesFromVideoNativeBatch(videoFile, positions, maxSamplingDurationSeconds, extendedLogging, results, out failureCategory, out failureHardwareDeviceType, allowD3D11GpuScale: false, forceCpuDecode: true, forcedCpuPolicy: "hardware-decode-failure-cpu-retry");
+					if (rescued) {
+						Logger.Instance.Info($"Hardware decoding failed on '{videoFile.Path}' ({e.Message}); decoded it in software instead.");
+						if (e.Message.Contains("av_hwdevice_ctx_create", StringComparison.Ordinal))
+							RecordHardwareRescue();
+					}
+					return rescued;
 				}
 				RecordNativeFailure(videoFile.Path, e);
 				Logger.Instance.Info($"Native FFmpeg batched graybyte extraction failed on '{videoFile.Path}', falling back to per-sample path for missing samples. hwPolicy={hardwarePolicy}. Staged {results.Count} of {requestedSamples} sample(s). Reason: {e.Message}");
@@ -770,14 +779,22 @@ namespace VDF.Core.FFTools {
 		/// could not produce (or all of them, without the native binding) fall back to the
 		/// per-frame <see cref="GetThumbnail"/> path, which itself falls back to the FFmpeg process.
 		/// </summary>
-		internal static unsafe byte[]?[] GetGrayFrames(string filePath, IReadOnlyList<double> positionsSeconds, bool extendedLogging, string? hardwareCodecName = null) {
+		internal static byte[]?[] GetGrayFrames(string filePath, IReadOnlyList<double> positionsSeconds, bool extendedLogging, string? hardwareCodecName = null) =>
+			GetGrayFrames(filePath, positionsSeconds, extendedLogging, out _, hardwareCodecName);
+
+		internal static byte[]?[] GetGrayFrames(string filePath, IReadOnlyList<double> positionsSeconds, bool extendedLogging, out GrayFrameSource source) =>
+			GetGrayFrames(filePath, positionsSeconds, extendedLogging, out source, null);
+
+		internal static unsafe byte[]?[] GetGrayFrames(string filePath, IReadOnlyList<double> positionsSeconds, bool extendedLogging, out GrayFrameSource source, string? hardwareCodecName) {
 			const int N = 32;
 			var frames = new byte[]?[positionsSeconds.Count];
-			if (ShouldUseNativeBinding) {
+			bool native = ShouldUseNativeBinding;
+			bool fellBack = false;
+			if (native) {
 				AVHWDeviceType hardwareDeviceType = AVHWDeviceType.AV_HWDEVICE_TYPE_NONE;
 				try {
 					FfmpegLogCapture.Reset();
-					using var vsd = new VideoStreamDecoder(filePath, hardwareDeviceType);
+					using var vsd = OpenNativeDecoder(filePath, hardwareDeviceType);
 					ThrowIfTiledHeifRequiresProcess(vsd, filePath);
 					VideoFrameConverter? converter = null;
 					Size converterSourceSize = default;
@@ -812,8 +829,8 @@ namespace VDF.Core.FFTools {
 					finally {
 						converter?.Dispose();
 					}
-					if (hardwareDeviceType != AVHWDeviceType.AV_HWDEVICE_TYPE_NONE && vsd.IsHardwareDecode)
-						RecordHardwareDecodeSuccessForCodec(hardwareCodecName);
+					if (hardwareDeviceType != AVHWDeviceType.AV_HWDEVICE_TYPE_NONE && vsd.DecodedOnGpu)
+						RecordNativeHardwareSuccessForCodec(hardwareCodecName);
 					RecordNativeSuccess();
 				}
 				catch (Exception e) {
@@ -833,7 +850,9 @@ namespace VDF.Core.FFTools {
 			}
 
 			for (int i = 0; i < positionsSeconds.Count; i++) {
-				frames[i] ??= GetThumbnail(new FfmpegSettings {
+				if (frames[i] != null) continue;
+				fellBack = true;
+				frames[i] = GetThumbnail(new FfmpegSettings {
 					File = filePath,
 					Position = TimeSpan.FromSeconds(positionsSeconds[i]),
 					GrayScale = 1,
@@ -841,7 +860,19 @@ namespace VDF.Core.FFTools {
 					SoftwareDecodeOnly = true
 				}, extendedLogging);
 			}
+			source = !native ? GrayFrameSource.Process : fellBack ? GrayFrameSource.Mixed : GrayFrameSource.Native;
 			return frames;
+		}
+
+		internal enum GrayFrameSource : byte { Native, Process, Mixed }
+		internal static GrayFrameSource CurrentGrayFrameSource => ShouldUseNativeBinding ? GrayFrameSource.Native : GrayFrameSource.Process;
+		internal static string? GrayFrameDecoderBuild() {
+			string native = FFmpegHelper.CanLoadNativeLibraries
+				? $"{ffmpeg.avcodec_version()}/{ffmpeg.avformat_version()}/{ffmpeg.swscale_version()}"
+				: "none";
+			string cli = FFToolsUtils.GetToolVersionLine(FFToolsUtils.FFTool.FFmpeg);
+			return cli.StartsWith("ffmpeg version", StringComparison.OrdinalIgnoreCase)
+				? $"{cli}|{native}|{CustomFFArguments}" : null;
 		}
 
 		static int GetGrayScaleSideLength(int sideLength) =>
@@ -904,7 +935,7 @@ namespace VDF.Core.FFTools {
 					if (!isGrayByte)
 						hardwarePolicy = settings.SoftwareDecodeOnly ? "software-decode-only" : GetHardwarePolicy(nativeHardwareDeviceType, enableHardwareAcceleration);
 					FfmpegLogCapture.Reset();
-					using var vsd = new VideoStreamDecoder(settings.File, nativeHardwareDeviceType);
+					using var vsd = OpenNativeDecoder(settings.File, nativeHardwareDeviceType);
 					ThrowIfTiledHeifRequiresProcess(vsd, settings.File);
 					openMs = phaseSw.ElapsedMilliseconds;
 
@@ -965,8 +996,8 @@ namespace VDF.Core.FFTools {
 						copyMs = phaseSw.ElapsedMilliseconds;
 						if (ShouldLogNativeSuccessTiming(extendedLogging))
 							LogNativeTiming(settings.File, settings.Position, true, vsd.IsHardwareDecode, hardwarePolicy, openMs, seekMs, decodeMs, transferMs, hardwareTransfers, convertMs, copyMs, totalSw.ElapsedMilliseconds);
-						if (nativeHardwareDeviceType != AVHWDeviceType.AV_HWDEVICE_TYPE_NONE && vsd.IsHardwareDecode)
-							RecordHardwareDecodeSuccessForCodec(
+						if (nativeHardwareDeviceType != AVHWDeviceType.AV_HWDEVICE_TYPE_NONE && vsd.DecodedOnGpu)
+							RecordNativeHardwareSuccessForCodec(
 							settings.HardwareCodecName,
 							settings.HardwareFamilyKey);
 						RecordNativeSuccess();
@@ -992,8 +1023,8 @@ namespace VDF.Core.FFTools {
 						copyMs = phaseSw.ElapsedMilliseconds;
 						if (ShouldLogNativeSuccessTiming(extendedLogging))
 							LogNativeTiming(settings.File, settings.Position, false, vsd.IsHardwareDecode, hardwarePolicy, openMs, seekMs, decodeMs, transferMs, hardwareTransfers, convertMs, copyMs, totalSw.ElapsedMilliseconds);
-						if (nativeHardwareDeviceType != AVHWDeviceType.AV_HWDEVICE_TYPE_NONE && vsd.IsHardwareDecode)
-							RecordHardwareDecodeSuccessForCodec(
+						if (nativeHardwareDeviceType != AVHWDeviceType.AV_HWDEVICE_TYPE_NONE && vsd.DecodedOnGpu)
+							RecordNativeHardwareSuccessForCodec(
 							settings.HardwareCodecName,
 							settings.HardwareFamilyKey);
 						RecordNativeSuccess();
@@ -1007,19 +1038,25 @@ namespace VDF.Core.FFTools {
 				if (IsNativeBindingLoadFailure(e)) {
 					RecordNativeFailure(settings.File, e);
 				}
-				else if (IsUnreachableFrameInCorruptFile(e, diagnostics)) {
+				else if (TrustsNativeCorruptVerdict(false) && IsUnreachableFrameInCorruptFile(e, diagnostics)) {
 					// The FFmpeg process would run the same decoders over the same damaged bytes.
 					Logger.Instance.Info($"Skipping process-mode retry for '{settings.File}' @ {settings.Position}: the frame is not reachable and FFmpeg reports a truncated or corrupt file. Reason: {NormalizeLogReason(e.Message, 240)} {NormalizeLogReason(StripHardwareFallbackNotices(diagnostics), 240)}");
 					return null;
 				}
-				else if (!settings.ForceCpuDecode && enableHardwareAcceleration && nativeHardwareDeviceType != AVHWDeviceType.AV_HWDEVICE_TYPE_NONE && IsHardwareImplicatedNativeFailure(e, diagnostics, failureText)) {
+				else if (!settings.ForceCpuDecode && enableHardwareAcceleration && nativeHardwareDeviceType != AVHWDeviceType.AV_HWDEVICE_TYPE_NONE) {
 					MarkConfiguredHardwareDecodeFailure(failureText);
 					RecordHardwareDecodeFailureForCodec(
 					settings.HardwareCodecName,
 					failureText,
 					settings.HardwareFamilyKey);
 					Logger.Instance.Info($"Native FFmpeg extraction hit a hardware decode failure on '{settings.File}', retrying with CPU decode. hwPolicy={hardwarePolicy}. Reason: {NormalizeLogReason(e.Message, 240)}{FormatFfmpegDiagnostics(diagnostics)}");
-					return GetThumbnail(settings with { ForceCpuDecode = true }, extendedLogging, timeoutMilliseconds);
+					byte[]? rescued = GetThumbnail(settings with { ForceCpuDecode = true, SoftwareDecodeOnly = true }, extendedLogging, timeoutMilliseconds);
+					if (rescued != null) {
+						Logger.Instance.Info($"Hardware decoding failed on '{settings.File}' ({e.Message}); decoded it in software instead.");
+						if (e.Message.Contains("av_hwdevice_ctx_create", StringComparison.Ordinal))
+							RecordHardwareRescue();
+					}
+					return rescued;
 				}
 				Logger.Instance.Info($"Failed using native FFmpeg binding on '{settings.File}', try switching to process mode. hwPolicy={hardwarePolicy}. Reason: {e.Message}");
 			}
@@ -1044,7 +1081,7 @@ namespace VDF.Core.FFTools {
 
 			if (!isGrayByte && hardwarePolicy == "unresolved")
 				hardwarePolicy = GetHardwarePolicy(GetConfiguredHardwareDeviceType(enableHardwareAcceleration), enableHardwareAcceleration);
-			bool processAttemptedHardware = enableHardwareAcceleration && !settings.SoftwareDecodeOnly && HardwareAccelerationMode != FFHardwareAccelerationMode.none;
+			bool processAttemptedHardware = enableHardwareAcceleration && ShouldUseHwaccelArgument(settings.SoftwareDecodeOnly);
 			if (processAttemptedHardware) {
 				psi.ArgumentList.Add("-hwaccel");
 				psi.ArgumentList.Add(HardwareAccelerationMode.ToString());
@@ -1354,6 +1391,7 @@ namespace VDF.Core.FFTools {
 		internal static bool GetGrayBytesFromVideo(FileEntry videoFile, List<float> positions, double maxSamplingDurationSeconds, bool extendedLogging, Action<int>? onSampleComplete = null) {
 			List<GrayByteRequest> requests = GetMissingGrayByteRequests(videoFile, positions, maxSamplingDurationSeconds);
 			int missingPositions = requests.Count;
+			bool isRetry = IsRetry(videoFile, missingPositions);
 			int completedSamples = 0;
 			void ReportCompletedSample() => onSampleComplete?.Invoke(++completedSamples);
 			for (int i = 0; i < positions.Count; i++) {
@@ -1384,9 +1422,10 @@ namespace VDF.Core.FFTools {
 					Logger.Instance.Info($"ERROR: Graybytes too dark of: {videoFile.Path}");
 					return false;
 				}
+				videoFile.Flags.Set(EntryFlags.ThumbnailError, false);
 				return true;
 			}
-			if (nativeGrayByteState == "available" &&
+			if (nativeGrayByteState == "available" && TrustsNativeCorruptVerdict(isRetry) &&
 				ShouldSkipProcessRetryForCorruptFile(
 					nativeFailureCategory,
 					nativeFailureHardwareDeviceType)) {
@@ -1412,9 +1451,13 @@ namespace VDF.Core.FFTools {
 					GrayScale = 1,
 					HardwareFamilyKey = hardwareFamilyKey,
 					HardwareCodecName = hardwareCodecName,
+					SoftwareDecodeOnly = nativeGrayByteState == "available",
+					ForceProcessDecode = nativeGrayByteState == "available",
 				}, extendedLogging);
 
 				if (data == null) {
+					if (nativeGrayByteState == "available" && nativeFailureCategory == FfmpegErrorCategory.CorruptOrTruncated)
+						Interlocked.Increment(ref _confirmedCorruptFiles);
 					videoFile.Flags.Set(EntryFlags.ThumbnailError);
 					return false;
 				}
@@ -1430,6 +1473,8 @@ namespace VDF.Core.FFTools {
 				return false;
 			}
 
+			if (nativeGrayByteState == "available")
+				RecordNativeFailure(videoFile.Path, new InvalidOperationException("Native batch failed; independent FFmpeg succeeded"), nativeFailureCategory, isRetry);
 			CommitGrayByteResults(videoFile, stagedResults, ref tooDarkCounter);
 			for (int i = reportedStagedResults; i < stagedResults.Count; i++)
 				ReportCompletedSample();
@@ -1438,6 +1483,7 @@ namespace VDF.Core.FFTools {
 				Logger.Instance.Info($"ERROR: Graybytes too dark of: {videoFile.Path}");
 				return false;
 			}
+			videoFile.Flags.Set(EntryFlags.ThumbnailError, false);
 			return true;
 		}
 
@@ -1549,7 +1595,7 @@ namespace VDF.Core.FFTools {
 
 				var openSw = Stopwatch.StartNew();
 				FfmpegLogCapture.Reset();
-				using var vsd = new VideoStreamDecoder(filePath, hardwareDeviceType);
+				using var vsd = OpenNativeDecoder(filePath, hardwareDeviceType);
 				long openMs = openSw.ElapsedMilliseconds;
 				VideoFrameConverter? converter = null;
 				Size converterSourceSize = default;
@@ -1577,8 +1623,8 @@ namespace VDF.Core.FFTools {
 					converter?.Dispose();
 				}
 
-				if (hardwareDeviceType != AVHWDeviceType.AV_HWDEVICE_TYPE_NONE && vsd.IsHardwareDecode)
-					RecordHardwareDecodeSuccessForCodec(hardwareCodecName);
+				if (hardwareDeviceType != AVHWDeviceType.AV_HWDEVICE_TYPE_NONE && vsd.DecodedOnGpu)
+					RecordNativeHardwareSuccessForCodec(hardwareCodecName);
 				if (anySuccess)
 					RecordNativeSuccess();
 				return anySuccess;
@@ -1811,6 +1857,7 @@ namespace VDF.Core.FFTools {
 		public string? HardwareFamilyKey;
 		public string? HardwareCodecName;
 		public bool ForceCpuDecode;
+		internal bool ForceProcessDecode;
 		/// <summary>Target max width for non-fullsize thumbnails; 0 = default (100). Downscale only.</summary>
 		public int MaxWidth;
 		/// <summary>JPEG quality 1-100; 0 = default (90).</summary>

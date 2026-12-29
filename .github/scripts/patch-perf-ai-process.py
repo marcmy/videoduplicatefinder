@@ -54,7 +54,7 @@ def patch_ai_process_fallback() -> None:
 \t\t\t\t\t\tGetGrayAndRgb224CliBounded(
 \t\t\t\t\t\t\tvideoFile.Path,
 \t\t\t\t\t\t\tTimeSpan.FromSeconds(position),
-\t\t\t\t\t\t\tsoftwareDecodeOnly: false,
+\t\t\t\t\t\t\tsoftwareDecodeOnly: nativeFailed,
 \t\t\t\t\t\t\textendedLogging);
 \t\t\t\t\tif (combinedGray != null) {
 \t\t\t\t\t\tvideoFile.grayBytes[position] = combinedGray;
@@ -70,7 +70,7 @@ def patch_ai_process_fallback() -> None:
 \t\t\t\t\t\t\tbyte[]? rgbRetry = GetAiRgb224Cli(
 \t\t\t\t\t\t\t\tvideoFile.Path,
 \t\t\t\t\t\t\t\tTimeSpan.FromSeconds(position),
-\t\t\t\t\t\t\t\tsoftwareDecodeOnly: false,
+\t\t\t\t\t\t\t\tsoftwareDecodeOnly: nativeFailed,
 \t\t\t\t\t\t\t\textendedLogging);
 \t\t\t\t\t\t\tif (rgbRetry != null)
 \t\t\t\t\t\t\t\tembeddingSink.SubmitFrame(videoFile, position, rgbRetry);
@@ -88,8 +88,12 @@ def patch_ai_process_fallback() -> None:
 \t\t\t\t\t\tGrayScale = 1,
 \t\t\t\t\t\tHardwareFamilyKey = hardwareFamilyKey,
 \t\t\t\t\t\tHardwareCodecName = hardwareCodecName,
+\t\t\t\t\t\tSoftwareDecodeOnly = nativeFailed,
+\t\t\t\t\t\tForceProcessDecode = nativeFailed,
 \t\t\t\t\t}, extendedLogging);
 \t\t\t\t\tif (gray == null) {
+\t\t\t\t\t\tif (nativeFailed && nativeFailureCategory == FfmpegErrorCategory.CorruptOrTruncated)
+\t\t\t\t\t\t\tSystem.Threading.Interlocked.Increment(ref _confirmedCorruptFiles);
 \t\t\t\t\t\tvideoFile.Flags.Set(EntryFlags.ThumbnailError);
 \t\t\t\t\t\treturn false;
 \t\t\t\t\t}
@@ -102,14 +106,17 @@ def patch_ai_process_fallback() -> None:
 \t\t\t\t\tbyte[]? rgb = GetAiRgb224Cli(
 \t\t\t\t\t\tvideoFile.Path,
 \t\t\t\t\t\tTimeSpan.FromSeconds(position),
-\t\t\t\t\t\tsoftwareDecodeOnly: false,
+\t\t\t\t\t\tsoftwareDecodeOnly: nativeFailed,
 \t\t\t\t\t\textendedLogging);
 \t\t\t\t\tif (rgb != null)
 \t\t\t\t\t\tembeddingSink.SubmitFrame(videoFile, position, rgb);
 \t\t\t\t}
 
 \t\t\t\tonSampleComplete?.Invoke(i + 1);
-\t\t\t}'''
+\t\t\t}
+
+\t\t\tif (nativeFailed && initiallyMissingGray.Count > 0)
+\t\t\t\tRecordNativeFailure(videoFile.Path, new InvalidOperationException("Native gray+AI batch failed; independent FFmpeg succeeded"), nativeFailureCategory, isRetry);'''
 
     method = method[:loop_start] + replacement + method[loop_end:]
     text = text[:method_start] + method + text[method_end:]

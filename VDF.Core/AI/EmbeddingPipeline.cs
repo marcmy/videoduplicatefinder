@@ -53,10 +53,12 @@ namespace VDF.Core.AI {
 		readonly UnionEmbeddingStore store;
 		readonly CancellationToken token;
 		readonly Task worker;
+		readonly FramePool framePool;
 		volatile bool faulted;
 		int embeddedCount;
 
-		public EmbeddingPipeline(string modelPath, UnionEmbeddingStore store, CancellationToken token) {
+		public EmbeddingPipeline(string modelPath, UnionEmbeddingStore store, CancellationToken token, FramePool? framePool = null) {
+			this.framePool = framePool ?? FramePool.Shared;
 			this.store = store;
 			this.token = token;
 			embedder = new OnnxEmbedder(modelPath);
@@ -72,15 +74,15 @@ namespace VDF.Core.AI {
 
 		public void SubmitFrame(FileEntry entry, double positionKey, byte[] rgb224) {
 			if (faulted) {
-				FramePool.Shared.Return(rgb224);
+				framePool.Return(rgb224);
 				return;
 			}
 			pending.TryAdd((entry, positionKey), 0);
 			try {
 				queue.Add((entry, positionKey, rgb224), token);
 			}
-			catch (OperationCanceledException) { pending.TryRemove((entry, positionKey), out _); FramePool.Shared.Return(rgb224); }
-			catch (InvalidOperationException) { pending.TryRemove((entry, positionKey), out _); FramePool.Shared.Return(rgb224); /* completed while a decoder was mid-submit */ }
+			catch (OperationCanceledException) { pending.TryRemove((entry, positionKey), out _); framePool.Return(rgb224); }
+			catch (InvalidOperationException) { pending.TryRemove((entry, positionKey), out _); framePool.Return(rgb224); /* completed while a decoder was mid-submit */ }
 		}
 
 		/// <summary>No more frames will arrive; returns when everything queued is embedded.</summary>
@@ -128,7 +130,7 @@ namespace VDF.Core.AI {
 					foreach ((FileEntry entry, double key) done in batchEntries)
 						pending.TryRemove(done, out _);
 					foreach (byte[] frame in batchFrames)
-						FramePool.Shared.Return(frame);
+						framePool.Return(frame);
 					batchFrames.Clear();
 					batchEntries.Clear();
 				}
@@ -141,7 +143,7 @@ namespace VDF.Core.AI {
 				try {
 					while (queue.TryTake(out var dropped, Timeout.Infinite)) {
 						pending.TryRemove((dropped.entry, dropped.key), out _);
-						FramePool.Shared.Return(dropped.rgb);
+						framePool.Return(dropped.rgb);
 					}
 				}
 				catch (InvalidOperationException) { /* completed and empty — done */ }

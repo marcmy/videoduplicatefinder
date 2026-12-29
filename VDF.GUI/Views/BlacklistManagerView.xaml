@@ -73,7 +73,7 @@
                     <DataTemplate x:DataType="vm:BlacklistEntryVM">
                         <StackPanel Margin="2">
                             <TextBlock Classes="ltr" Text="{Binding PathsDisplay}"
-                                       FontFamily="Consolas, Menlo, monospace"
+                                       FontFamily="Consolas, Menlo, DejaVu Sans Mono, Liberation Mono, monospace"
                                        FontSize="12"
                                        TextWrapping="NoWrap" />
                         </StackPanel>
