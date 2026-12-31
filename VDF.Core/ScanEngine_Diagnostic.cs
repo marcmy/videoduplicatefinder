@@ -223,6 +223,7 @@ namespace VDF.Core {
 				else {
 					var gray = new byte[]?[positions.Count];
 					bool complete = entry.mediaInfo != null;
+					entry.SnapCachedPositionKeys(positions, Settings.MaxSamplingDurationSeconds);
 					for (int j = 0; complete && j < positions.Count; j++) {
 						double idx = entry.GetGrayBytesIndex(positions[j], Settings.MaxSamplingDurationSeconds);
 						if (!entry.grayBytes.TryGetValue(idx, out byte[]? data) || data == null)
@@ -384,7 +385,6 @@ namespace VDF.Core {
 			bool excludedHardLink = false;
 			if (isDuplicate && Settings.ExcludeHardLinks &&
 				a.FileSize == b.FileSize &&
-				(a.IsImage || a.mediaInfo!.Duration == b.mediaInfo!.Duration) &&
 				HardLinkUtils.AreSameFile(a.Path, b.Path)) {
 				sb.AppendLine("--- Hard link check ---");
 				sb.AppendLine("FAIL — both paths are hard links to the same data on disk and 'exclude hard links' is enabled.");
@@ -571,7 +571,7 @@ namespace VDF.Core {
 				for (int i = 0; i < 2; i++) {
 					double interval = GetAiPartialIntervalSeconds(pair[i].mediaInfo!.Duration.TotalSeconds);
 					IReadOnlyList<byte[]>? frames = SampleAiKeyframes?.Invoke(pair[i].Path);
-					if (frames == null && SampleDenseEmbeddings(pair[i].Path, interval, embedder, embedLock, out var sampled, out _) >= 0)
+					if (frames == null && SampleDenseEmbeddings(pair[i], interval, embedder, embedLock, out var sampled, out _) >= 0)
 						frames = sampled;
 					if (frames == null) {
 						sb.AppendLine($"FAIL — the keyframes of the {(i == 0 ? "longer" : "shorter")} video could not be decoded.");

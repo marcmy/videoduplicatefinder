@@ -150,17 +150,26 @@ namespace VDF.GUI.ViewModels {
 
 		public ReactiveCommand<Unit, Unit> CheckWhenIdenticalCommand => ReactiveCommand.Create(() => {
 			using var undoBatch = BeginSelectionUndoBatch();
-			CheckAllButOne(ScopedDuplicates(), (d, first) => d.EqualsFull(first), c => c[0], d => d.IsTombstone);
+			var scope = ScopedDuplicates();
+			RunKeepingWholeLinkSets(scope, keep =>
+				ForEachGroupCluster(scope, (d, first) => d.EqualsFull(first), (first, cluster) => {
+					foreach (var dup in cluster)
+						dup.Checked = true;
+					first.Checked = false;
+					keep(first);
+				}));
 		});
 
 		public ReactiveCommand<Unit, Unit> CheckWhenIdenticalButSizeCommand => ReactiveCommand.Create(() => {
 			using var undoBatch = BeginSelectionUndoBatch();
-			CheckAllButSmallest(ScopedDuplicates(), identicalOnly: true, d => d.IsTombstone);
+			var scope = ScopedDuplicates();
+			RunKeepingWholeLinkSets(scope, keep => CheckAllButSmallest(scope, identicalOnly: true, d => d.IsTombstone, keep));
 		});
 
 		public ReactiveCommand<Unit, Unit> CheckLargestCommand => ReactiveCommand.Create(() => {
 			using var undoBatch = BeginSelectionUndoBatch();
-			CheckAllButSmallest(ScopedDuplicates(), identicalOnly: false, d => d.IsTombstone);
+			var scope = ScopedDuplicates();
+			RunKeepingWholeLinkSets(scope, keep => CheckAllButSmallest(scope, identicalOnly: false, d => d.IsTombstone, keep));
 		});
 
 		/// <summary>
@@ -171,7 +180,7 @@ namespace VDF.GUI.ViewModels {
 		/// excerpt and the rest of the video would be lost. "Already deleted" entries are never the
 		/// file that is kept, or the last real copy would be checked for deletion.
 		/// </summary>
-		internal static void CheckAllButSmallest(IEnumerable<DuplicateItemVM> scoped, bool identicalOnly, Func<DuplicateItemVM, bool> isTombstone) {
+		internal static void CheckAllButSmallest(IEnumerable<DuplicateItemVM> scoped, bool identicalOnly, Func<DuplicateItemVM, bool> isTombstone, Action<DuplicateItemVM>? preserve = null) {
 			if (!identicalOnly)
 				scoped = scoped.GroupBy(d => d.ItemInfo.GroupId)
 					.Where(g => !g.Any(d => d.ItemInfo.Flags.HasFlag(DuplicateFlags.PartialClip)))
@@ -181,6 +190,7 @@ namespace VDF.GUI.ViewModels {
 				// A file of unknown or zero size is no copy worth keeping.
 				var keep = cluster.OrderBy(d => d.ItemInfo.SizeLong <= 0).ThenBy(d => d.ItemInfo.SizeLong).FirstOrDefault(d => !isTombstone(d));
 				if (keep == null) return;
+				preserve?.Invoke(keep);
 				foreach (var dup in cluster)
 					dup.Checked = !ReferenceEquals(dup, keep);
 			});
@@ -188,12 +198,30 @@ namespace VDF.GUI.ViewModels {
 
 		public ReactiveCommand<Unit, Unit> CheckOldestCommand => ReactiveCommand.Create(() => {
 			using var undoBatch = BeginSelectionUndoBatch();
-			CheckAllButOne(ScopedDuplicates(), (d, first) => d.EqualsButQuality(first), c => c.MaxBy(d => d.ShownDate)!, d => d.IsTombstone);
+			var scope = ScopedDuplicates();
+			RunKeepingWholeLinkSets(scope, keep =>
+				ForEachGroupCluster(scope, (d, first) => d.EqualsButQuality(first), (first, cluster) => {
+					cluster.Add(first);
+					cluster = cluster.OrderByDescending(s => s.ShownDate).ToList();
+					cluster[0].Checked = false;
+					for (int i = 1; i < cluster.Count; i++)
+						cluster[i].Checked = true;
+					keep(cluster[0]);
+				}));
 		});
 
 		public ReactiveCommand<Unit, Unit> CheckNewestCommand => ReactiveCommand.Create(() => {
 			using var undoBatch = BeginSelectionUndoBatch();
-			CheckAllButOne(ScopedDuplicates(), (d, first) => d.EqualsButQuality(first), c => c.MinBy(d => d.ShownDate)!, d => d.IsTombstone);
+			var scope = ScopedDuplicates();
+			RunKeepingWholeLinkSets(scope, keep =>
+				ForEachGroupCluster(scope, (d, first) => d.EqualsButQuality(first), (first, cluster) => {
+					cluster.Add(first);
+					cluster = cluster.OrderBy(s => s.ShownDate).ToList();
+					cluster[0].Checked = false;
+					for (int i = 1; i < cluster.Count; i++)
+						cluster[i].Checked = true;
+					keep(cluster[0]);
+				}));
 		});
 
 		/// <summary>
@@ -221,8 +249,22 @@ namespace VDF.GUI.ViewModels {
 
 			using var undoBatch = BeginSelectionUndoBatch();
 			var criteria = ActiveQualityCriteria.ToList();
-			CheckAllButOne(ScopedDuplicates(), (d, first) => d.EqualsButQuality(first),
-				c => QualityRanker.PickKeeper(c, criteria, d => d.ItemInfo.IsImage), d => d.IsTombstone);
+			var scope = ScopedDuplicates();
+			RunKeepingWholeLinkSets(scope, keep =>
+				ForEachGroupCluster(scope, (d, first) => d.EqualsButQuality(first), (first, cluster) => {
+					cluster.Insert(0, first);
+
+					var keeper = VDF.Core.Utils.QualityRanker.PickKeeper(
+						cluster,
+						criteria,
+						d => d.ItemInfo.IsImage);
+
+					keeper.Checked = false;
+					for (int i = 0; i < cluster.Count; i++)
+						if (cluster[i].ItemInfo.Path != keeper.ItemInfo.Path)
+							cluster[i].Checked = true;
+					keep(keeper);
+				}));
 		});
 
 		public ReactiveCommand<Unit, Unit> CheckMissingFilesCommand => ReactiveCommand.Create(() => {
@@ -474,10 +516,14 @@ namespace VDF.GUI.ViewModels {
 			var plan = ComputeCustomSelection(visibleItems, data, d => d.IsTombstone);
 
 			using var undoBatch = BeginSelectionUndoBatch();
-			foreach (var keeper in plan.Keepers)
-				keeper.Checked = false;
-			foreach (var item in plan.ToCheck)
-				item.Checked = true;
+			RunKeepingWholeLinkSets(visibleItems, keep => {
+				foreach (var keeper in plan.Keepers)
+					keeper.Checked = false;
+				foreach (var item in plan.ToCheck)
+					item.Checked = true;
+				foreach (var keeper in plan.Keepers)
+					keep(keeper);
+			});
 		}
 
 		/// <summary>

@@ -24,6 +24,7 @@ namespace VDF.GUI.Tests {
 
 		static FileEntry Entry(string path, EntryFlags flags = 0, long size = 100,
 			DateTime? created = null, TimeSpan? duration = null, long videoBitRate = 0) {
+			path = TestPaths.Native(path);
 			var entry = new FileEntry {
 				Folder = System.IO.Path.GetDirectoryName(path) ?? string.Empty,
 				FileSize = size,
@@ -56,7 +57,7 @@ namespace VDF.GUI.Tests {
 			Assert.True(DatabaseEditorRules.Matches(excluded, new DbFilterState { Flag = EntryFlags.ManuallyExcluded }));
 			Assert.False(DatabaseEditorRules.Matches(video, new DbFilterState { Flag = EntryFlags.ManuallyExcluded }));
 			Assert.True(DatabaseEditorRules.Matches(video, new DbFilterState { Search = "CLIP" })); // case-insensitive
-			Assert.False(DatabaseEditorRules.Matches(video, new DbFilterState { Search = @"D:\b" }));
+			Assert.False(DatabaseEditorRules.Matches(video, new DbFilterState { Search = TestPaths.Native(@"D:\b") }));
 			// combined: errors-only AND search must both hold
 			Assert.False(DatabaseEditorRules.Matches(broken, new DbFilterState { ErrorsOnly = true, Search = "photo" }));
 		}

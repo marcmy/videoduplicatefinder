@@ -66,7 +66,7 @@ public class DatabaseCountTests : IDisposable {
 	public void EmptyOrUnknownFolder_CountsZero() {
 		Add("a.mp4");
 
-		Assert.Equal(0, ScanEngine.CountDatabaseEntriesUnder(@"D:\vdf-count-elsewhere-" + Guid.NewGuid().ToString("N")));
+		Assert.Equal(0, ScanEngine.CountDatabaseEntriesUnder(TestPaths.Native(@"D:\vdf-count-elsewhere-" + Guid.NewGuid().ToString("N"))));
 		Assert.Equal(0, ScanEngine.CountDatabaseEntriesUnder(""));
 	}
 }

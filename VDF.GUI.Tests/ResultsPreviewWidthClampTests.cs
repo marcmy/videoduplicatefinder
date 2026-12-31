@@ -17,7 +17,7 @@
 using VDF.GUI.Data;
 
 namespace VDF.GUI.Tests {
-	[Collection("SettingsFile")] // SettingsFile.Instance is static, and SettingsLoadRecoveryTests replaces it
+	[Collection(SettingsFileInstanceCollection.Name)]
 	public class ResultsPreviewWidthClampTests {
 		[Fact]
 		public void PreviewColumn_CanGrowPastTheOld480Cap() {

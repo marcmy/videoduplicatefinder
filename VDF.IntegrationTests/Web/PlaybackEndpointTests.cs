@@ -18,8 +18,11 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 using Microsoft.AspNetCore.Http;
+using FFmpeg.AutoGen;
 using VDF.Core;
 using VDF.Core.FFTools;
+using VDF.Core.FFTools.FFmpegNative;
+using VDF.Core.Utils;
 using VDF.Core.ViewModels;
 using VDF.IntegrationTests.Fixtures;
 using VDF.Web.Services;
@@ -132,6 +135,115 @@ public sealed class PlaybackEndpointTests : IDisposable {
 
 		foreach (double at in new[] { 0, 0.6, 2.6, 3.4, 5.6 })
 			Assert.True(Picture(video, at).AsSpan().SequenceEqual(Picture(recording, at)), $"another picture at {at}");
+	}
+
+	static double MediaSeconds(VideoStreamDecoder decoder, AVFrame frame) {
+		long pts = frame.best_effort_timestamp != ffmpeg.AV_NOPTS_VALUE ? frame.best_effort_timestamp : frame.pts;
+		Assert.NotEqual(ffmpeg.AV_NOPTS_VALUE, pts);
+		AVRational tb = decoder.StreamTimeBase;
+		return pts * (tb.num / (double)tb.den) - decoder.FormatStartSeconds;
+	}
+
+	[SkippableFact]
+	public void NativePausedPicture_OfARecording_MatchesProcessAndTargetTimestamp() {
+		SkipWithoutFfmpeg();
+		Skip.If(!_fixture.NativeBindingAvailable, "FFmpeg native libraries not available");
+		string video = Make("native-exact.mp4"), recording = Path.Combine(_folder, "native-exact.ts");
+		Run(FfmpegEngine.FFmpegPath, "-v", "error", "-y", "-i", video, "-map", "0:v", "-c", "copy", recording);
+		FfmpegEngine.ResetNativeBindingHealthForTests();
+		int opens = 0;
+		FfmpegEngine.beforeNativeOpen = (_, _) => opens++;
+		using var log = new LogCollector();
+
+		// Deliberately include zero, positions before the first two-second GOP ends,
+		// and a position beyond the five-second seek lead-in. TS starts after zero.
+		foreach (double at in new[] { 0, 0.6, 2.6, 3.4, 5.6 }) {
+			TimeSpan position = TimeSpan.FromSeconds(at);
+			using (var decoder = new VideoStreamDecoder(recording)) {
+				Assert.True(decoder.StreamStartPts > 0);
+				Assert.True(decoder.TryDecodeFrame(out var frame, position, out _, FFToolsUtils.SeekLeadIn(recording)),
+					$"Native decoder could not reach {at}s");
+				// Assert the actual decoded PTS, not just the requested time in the caller.
+				Assert.InRange(MediaSeconds(decoder, frame), at - 0.001, at + 0.001);
+			}
+
+			FfmpegEngine.UseNativeBinding = true;
+			Assert.True(FfmpegEngine.ShouldAttemptNativeBinding);
+			byte[]? native = ScanEngine.ExtractThumbnailJpeg(recording, position, exact: true);
+			Assert.NotNull(native);
+			FfmpegEngine.UseNativeBinding = false;
+			byte[]? process = ScanEngine.ExtractThumbnailJpeg(recording, position, exact: true);
+			Assert.NotNull(process);
+
+			// Native and process JPEG encoders need not produce identical bytes. Decode
+			// both JPEGs back to grayscale and compare pixels rather than the encoding.
+			byte[] Gray(byte[] jpeg, string name) {
+				string path = Path.Combine(_folder, name);
+				File.WriteAllBytes(path, jpeg);
+				byte[]? gray = FfmpegEngine.GetThumbnail(new FfmpegSettings {
+					File = path, Position = TimeSpan.Zero, GrayScale = 1, SoftwareDecodeOnly = true,
+				}, false);
+				Assert.NotNull(gray);
+				return gray;
+			}
+			float diff = GrayBytesUtils.PercentageDifference(Gray(native, "native.jpg"), Gray(process, "process.jpg"));
+			Assert.True(diff < 0.05f, $"Native and process pictures differ by {diff:P2} at {at}s");
+		}
+		Assert.Equal(5, opens); // Each exact thumbnail actually attempted native extraction.
+		Assert.False(log.Any("Failed using native FFmpeg binding"), "Native extraction silently fell back to the process");
+	}
+
+	[SkippableFact]
+	public void NativeExactLeadIn_ClampedZero_RequiresFreshDecoder() {
+		SkipWithoutFfmpeg();
+		Skip.If(!_fixture.NativeBindingAvailable, "FFmpeg native libraries not available");
+		string video = Make("native-reuse.mp4"), recording = Path.Combine(_folder, "native-reuse.ts");
+		Run(FfmpegEngine.FFmpegPath, "-v", "error", "-y", "-i", video, "-map", "0:v", "-c", "copy", recording);
+		TimeSpan leadIn = FFToolsUtils.SeekLeadIn(recording);
+		TimeSpan later = TimeSpan.FromSeconds(3.4), earlier = TimeSpan.FromSeconds(0.6);
+		Assert.True(leadIn > later);
+
+		using (var decoder = new VideoStreamDecoder(recording)) {
+			Assert.True(decoder.TryDecodeFrame(out var frame, later, out _, leadIn));
+			Assert.InRange(MediaSeconds(decoder, frame), 3.399, 3.401);
+			// A lead-in clamped to the beginning cannot simply continue consuming
+			// this decoder's input: that would silently return a later frame.
+			Assert.False(decoder.TryDecodeFrame(out _, earlier, out _, leadIn));
+		}
+		using (var decoder = new VideoStreamDecoder(recording)) {
+			Assert.True(decoder.TryDecodeFrame(out var frame, earlier, out _, leadIn));
+			Assert.InRange(MediaSeconds(decoder, frame), 0.599, 0.601);
+		}
+	}
+
+	[SkippableFact]
+	public void NativeSingleAndBatchTargets_AreRelativeToContainerStart_NotVideoStart() {
+		SkipWithoutFfmpeg();
+		Skip.If(!_fixture.NativeBindingAvailable, "FFmpeg native libraries not available");
+		string video = Make("offset.mp4", "-vf", "setpts=PTS+0.4/TB", "-c:v", "libx264",
+			"-preset", "veryfast", "-g", "50", "-sc_threshold", "0", "-pix_fmt", "yuv420p", "-c:a", "aac",
+			"-output_ts_offset", "5");
+		var positions = new[] { TimeSpan.FromSeconds(0.8), TimeSpan.FromSeconds(2.8), TimeSpan.FromSeconds(4.8) };
+		using (var decoder = new VideoStreamDecoder(video)) {
+			Assert.True(decoder.FormatStartSeconds > 4);
+			AVRational tb = decoder.StreamTimeBase;
+			Assert.True(decoder.StreamStartPts * (tb.num / (double)tb.den) - decoder.FormatStartSeconds > 0.2,
+				"The fixture must have a video stream beginning after the container's audio stream");
+			Assert.True(decoder.TryDecodeFrame(out var frame, TimeSpan.Zero));
+			Assert.InRange(MediaSeconds(decoder, frame), 0.3, 0.6); // first video frame, not an invalid seek to zero
+			foreach (TimeSpan position in positions) {
+				Assert.True(decoder.TryDecodeFrame(out frame, position));
+				Assert.InRange(MediaSeconds(decoder, frame), position.TotalSeconds - 0.001, position.TotalSeconds + 0.041);
+			}
+		}
+		using (var decoder = new VideoStreamDecoder(video)) {
+			int count = 0;
+			Assert.True(decoder.TryDecodeFrames(positions, (position, frame, _) => {
+				Assert.Equal(positions[count++], position);
+				Assert.InRange(MediaSeconds(decoder, frame), position.TotalSeconds - 0.001, position.TotalSeconds + 0.041);
+			}, out _));
+			Assert.Equal(positions.Length, count);
+		}
 	}
 
 	[SkippableFact]

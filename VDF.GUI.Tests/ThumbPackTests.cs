@@ -76,6 +76,9 @@ namespace VDF.GUI.Tests {
 			}), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 			Assert.True(encodeStarted.Wait(TimeSpan.FromSeconds(5)));
 
+			// A dedicated thread, not the pool: on a busy CI runner the other tests' blocking
+			// waits can starve the pool, and a Task.Run reader then simply never starts within
+			// the deadline — failing the test without any lock being held.
 			var reader = Task.Factory.StartNew(() => pack.TryGetEntry("seed", out _, out _),
 				CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 			try {

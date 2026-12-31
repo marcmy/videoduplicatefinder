@@ -53,7 +53,7 @@ namespace VDF.CLI.Commands {
 		}
 
 		/// <summary>
-		/// An AI option on a system without ONNX Runtime (Intel Macs): the error to print before
+		/// An AI option on a system without a compatible ONNX Runtime build: the error to print before
 		/// the scan. Null when no AI option is on or AI matching works here.
 		/// </summary>
 		internal static string? AiProblem(VDF.Core.Settings settings) =>

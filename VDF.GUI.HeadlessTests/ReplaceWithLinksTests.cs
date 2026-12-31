@@ -41,9 +41,10 @@ public class ReplaceWithLinksTests {
 	}
 
 	[Theory]
-	[InlineData(true)]
-	[InlineData(false)]
-	public Task CheckedFile_IsReplaced_OrStaysWhenNoLinkCanBeMade(bool linkable) => HeadlessUi.Run(async () => {
+	[InlineData(true, false)]
+	[InlineData(false, false)]
+	[InlineData(true, true)]
+	public Task CheckedFile_IsReplaced_OrStaysWhenNoLinkCanBeMade(bool linkable, bool hasOutsideLink) => HeadlessUi.Run(async () => {
 		HeadlessUi.Shell();
 		string dir = Directory.CreateTempSubdirectory("vdf-links").FullName;
 		string? folder = DatabaseUtils.CustomDatabaseFolder;
@@ -58,11 +59,19 @@ public class ReplaceWithLinksTests {
 			else if (UnlinkableFile.Create(dir, "keep") is var (path, c)) (keep, cleanup) = (path, c);
 			else return;
 			File.WriteAllText(dup, "duplicate");
+			string outside = Path.Combine(dir, "outside.mp4");
+			if (hasOutsideLink)
+				HardLinkUtils.CreateHardLink(outside, dup);
 			var vm = new MainWindowVM();
 			Guid group = Guid.NewGuid();
 			foreach (string file in new[] { keep, dup })
 				vm.Duplicates.Add(new DuplicateItemVM(new DuplicateItem(new FileEntry(file) { mediaInfo = new MediaInfo() }, 0f, group, DuplicateFlags.None)));
+			if (hasOutsideLink) {
+				vm.Duplicates[1].ItemInfo.HardLinkSetId = 1;
+				vm.Duplicates[1].ItemInfo.HardLinkCount = 2;
+			}
 			vm.Duplicates[1].Checked = true;
+			string initialTotal = vm.TotalSizeRemoved;
 			vm.RebuildResultsList();
 
 			vm.CreateHardLinksForCheckedItemsCommand.Execute().Subscribe();
@@ -75,11 +84,19 @@ public class ReplaceWithLinksTests {
 				}
 				Assert.Empty(vm.Duplicates);
 				Assert.True(HardLinkUtils.AreSameFile(keep, dup));
+				if (hasOutsideLink) {
+					// The original data survives through its other name, so no bytes were freed.
+					Assert.Equal("duplicate", File.ReadAllText(outside));
+					Assert.Equal(initialTotal, vm.TotalSizeRemoved);
+				}
+				else
+					Assert.NotEqual(initialTotal, vm.TotalSizeRemoved);
 			}
 			else {
 				Assert.Equal(string.Format(App.Lang["Message.DeleteCompletedWithFailures"], 0, 1, 1), await Answer(MessageBoxButtons.Ok));
 				Assert.Equal("duplicate", File.ReadAllText(dup));
 				Assert.Equal(2, vm.Duplicates.Count);
+				Assert.Equal(initialTotal, vm.TotalSizeRemoved);
 			}
 		}
 		finally {

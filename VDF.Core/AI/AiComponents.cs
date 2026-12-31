@@ -36,49 +36,43 @@ namespace VDF.Core.AI {
 	/// executable.
 	/// </summary>
 	public static partial class AiComponents {
-		/// <summary>
-		/// Pinned ONNX Runtime version. Must match the Microsoft.ML.OnnxRuntime.Managed
-		/// PackageReference. To move to another version: check the signature of Microsoft's
-		/// NuGet package (dotnet nuget verify), build the mirror archives from it (the
-		/// platform's library plus onnxruntime-LICENSE.txt and onnxruntime-ThirdPartyNotices.txt
-		/// in one zip), upload them to the ai-models-v1 release and renew every hash in
-		/// <see cref="RuntimePackages"/>. Recheck VcRuntimeLibraries as well,
-		/// and docs/Privacy.md in the ONNX Runtime repo for what it sends and how to stop it
-		/// (<see cref="DisableRuntimeTelemetry"/>).
-		/// </summary>
-		public const string RuntimeVersion = "1.32.0";
+		/// <summary>The CPU runtime and its matching Managed wrapper. Keep this C API version
+		/// aligned with the fork's DirectML runtime (1.32 managed cannot load 1.23 native).</summary>
+		public const string CpuRuntimeVersion = "1.23.2";
+		public const string DirectMLRuntimeVersion = "1.23.0";
+		internal const string ForceCpuRuntimeEnvVar = "VDF_AI_CPU_RUNTIME";
 
-		/// <param name="Library">The library's name in both archives and in <see cref="AiFolder"/>.</param>
-		/// <param name="MirrorSha256">Hash of onnxruntime-{platform}-{version}.zip on the VDF repo.</param>
-		/// <param name="MicrosoftArchive">Name of the release archive on microsoft/onnxruntime.</param>
-		internal sealed record RuntimePackage(string Library, string MirrorSha256, string MicrosoftArchive, string MicrosoftSha256);
+		public static string RuntimeVersion => UsesDirectMLRuntime ? DirectMLRuntimeVersion : CpuRuntimeVersion;
+		public static string RuntimeDescription => UsesDirectMLRuntime ? $"{DirectMLRuntimeVersion}, DirectML GPU" : $"{CpuRuntimeVersion}, CPU";
+		// New marker intentionally invalidates previously installed, unverified downloads.
+		internal static string RuntimeVersionMarker => RuntimeVersion + (UsesDirectMLRuntime ? "-directml" : "") + "-verified1";
+		internal static bool UsesDirectMLRuntime => ShouldUseDirectML(Platform);
+		static bool ShouldUseDirectML(string platform) =>
+			platform is "win-x64" or "win-arm64" && !IsForceCpuRuntimeRequested();
+		static bool IsForceCpuRuntimeRequested() {
+			string? value = Environment.GetEnvironmentVariable(ForceCpuRuntimeEnvVar);
+			return value is "1" || string.Equals(value, "true", StringComparison.OrdinalIgnoreCase);
+		}
 
-		/// <summary>
-		/// The platforms ONNX Runtime still has a library for. Intel Macs are not among them
-		/// since version 1.24, so VDF runs there without AI matching.
-		/// </summary>
+		/// <summary>CPU archives pinned to SHA256 digests published on Microsoft's official v1.23.2 release.</summary>
+		internal sealed record RuntimePackage(string Library, string MicrosoftArchive, string Sha256);
 		internal static readonly IReadOnlyDictionary<string, RuntimePackage> RuntimePackages = new Dictionary<string, RuntimePackage> {
-			["win-x64"] = new("onnxruntime.dll",
-				"ef783d2b94f2b83ca309b7220005f808002927443b559220ae5782d798244aad",
-				$"onnxruntime-win-x64-{RuntimeVersion}.zip",
-				"aaa1d04fcf86bd31e84b90bc0cbde80e632bd0720dcc5d8ba05c4fe45c09d127"),
-			["win-arm64"] = new("onnxruntime.dll",
-				"9c06f469b38c24b223e22377765682ab85b2145bbe987b4e6ccfe404f7ceed79",
-				$"onnxruntime-win-arm64-{RuntimeVersion}.zip",
-				"5eacf4eb3bee0cc99e280ddef563c90c561de61b1e08809fe648922326e3ce50"),
-			["linux-x64"] = new("libonnxruntime.so",
-				"b33c241a12615933b5c1ccc867ca1a1ad76b9f6e18820f3f78b2421a5028a1f1",
-				$"onnxruntime-linux-x64-{RuntimeVersion}.tgz",
-				"bb169b7e374731730d2ae406fb39de7be4b315f413a9132efe896261c31bb503"),
-			["linux-arm64"] = new("libonnxruntime.so",
-				"225904ab3f4f1cdfda0defdd0f024da6d3badca49b8526795e289616d9cbedd9",
-				$"onnxruntime-linux-aarch64-{RuntimeVersion}.tgz",
-				"81a46251dd90da4122f4b9ceb4433f836fbc79ee1eddffca7c09033af81a1939"),
-			["osx-arm64"] = new("libonnxruntime.dylib",
-				"297d913802fef37f59cb82165bd2ea3cc010db47097b96260ab38c5fde6ec7b0",
-				$"onnxruntime-osx-arm64-{RuntimeVersion}.tgz",
-				"8ddca23f532b9d4fbb279ba9b08dab6c0ac94fdc9aec2eb44a1db7049216c043"),
+			["win-x64"] = new("onnxruntime.dll", $"onnxruntime-win-x64-{CpuRuntimeVersion}.zip",
+				"0b38df9af21834e41e73d602d90db5cb06dbd1ca618948b8f1d66d607ac9f3cd"),
+			["win-arm64"] = new("onnxruntime.dll", $"onnxruntime-win-arm64-{CpuRuntimeVersion}.zip",
+				"1cfe88b6435df3b5fb0e9f6bd7d6f5df1e887b6174de7f6e2a47bab956f3f168"),
+			["linux-x64"] = new("libonnxruntime.so", $"onnxruntime-linux-x64-{CpuRuntimeVersion}.tgz",
+				"1fa4dcaef22f6f7d5cd81b28c2800414350c10116f5fdd46a2160082551c5f9b"),
+			["linux-arm64"] = new("libonnxruntime.so", $"onnxruntime-linux-aarch64-{CpuRuntimeVersion}.tgz",
+				"7c63c73560ed76b1fac6cff8204ffe34fe180e70d6582b5332ec094810241e5c"),
+			["osx-arm64"] = new("libonnxruntime.dylib", $"onnxruntime-osx-arm64-{CpuRuntimeVersion}.tgz",
+				"b4d513ab2b26f088c66891dbbc1408166708773d7cc4163de7bdca0e9bbb7856"),
+			["osx-x64"] = new("libonnxruntime.dylib", $"onnxruntime-osx-x86_64-{CpuRuntimeVersion}.tgz",
+				"d10359e16347b57d9959f7e80a225a5b4a66ed7d7e007274a15cae86836485a6"),
 		};
+
+		// Official Microsoft-authored and NuGet-repository-signed nupkg (dotnet nuget verify --all).
+		internal const string DirectMLSha256 = "a33ec2382b3c440bab74042a135733bb6e5085f293b908d3997688a58fe307e7";
 
 		public const string ModelFileName = "dinov2-small-int8.onnx";
 		/// <summary>SHA256 of the model file (Xenova/dinov2-small ONNX export, quantized, Apache-2.0).</summary>
@@ -110,7 +104,7 @@ namespace VDF.Core.AI {
 		internal static readonly AsyncLocal<string?> TestPlatform = new();
 
 		/// <summary>OS and architecture of this process, named as in <see cref="RuntimePackages"/>.</summary>
-		static string Platform => TestPlatform.Value ??
+		internal static string Platform => TestPlatform.Value ??
 			$"{(OperatingSystem.IsWindows() ? "win" : OperatingSystem.IsMacOS() ? "osx" : "linux")}-{RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant()}";
 
 		/// <summary>False where ONNX Runtime has no library, so AI matching cannot be set up at all.</summary>
@@ -118,9 +112,7 @@ namespace VDF.Core.AI {
 
 		/// <summary>Why <see cref="IsSupported"/> is false, for the frontends without translations.</summary>
 		public static string UnsupportedMessage =>
-			(Platform == "osx-x64"
-				? $"AI matching is not available on Macs with an Intel chip: ONNX Runtime {RuntimeVersion} no longer supports them. On a Mac with an Apple chip, use the osx-arm64 build of VDF."
-				: $"AI matching is not available on this system: there is no ONNX Runtime {RuntimeVersion} for {Platform}.") +
+			$"AI matching is not available on this system: there is no ONNX Runtime {RuntimeVersion} for {Platform}." +
 			" Turn AI matching off to scan without it.";
 
 		static bool resolverInstalled;
@@ -128,7 +120,7 @@ namespace VDF.Core.AI {
 
 		/// <summary>
 		/// The Visual C++ runtime the pinned Windows build links dynamically (dumpbin
-		/// /dependents of onnxruntime.dll 1.32.0). VDF itself is Native AOT and its FFmpeg
+		/// /dependents of onnxruntime.dll 1.23.2). VDF itself is Native AOT and its FFmpeg
 		/// is static, so machines without the redistributable run VDF fine until AI matching
 		/// tries to load the runtime. Recheck when bumping RuntimeVersion.
 		/// </summary>
@@ -167,7 +159,7 @@ namespace VDF.Core.AI {
 		static bool HasCurrentRuntimeVersion() {
 			try {
 				string marker = Path.Combine(AiFolder, VersionMarkerFileName);
-				return File.Exists(marker) && File.ReadAllText(marker).Trim() == RuntimeVersion;
+				return File.Exists(marker) && File.ReadAllText(marker).Trim() == RuntimeVersionMarker;
 			}
 			catch { return false; }
 		}
@@ -297,18 +289,29 @@ namespace VDF.Core.AI {
 
 		internal readonly record struct DownloadSource(Uri Url, string Sha256);
 
-		/// <summary>
-		/// Where the runtime for a platform comes from. First the mirror on the VDF repo, built from
-		/// Microsoft's signed NuGet package: it holds only the library VDF loads and its license
-		/// texts, a tenth of the Windows archive. Then Microsoft's own release, which was offline
-		/// for three weeks in November 2026 (#956).
-		/// </summary>
-		internal static IReadOnlyList<DownloadSource> GetRuntimeSources(string platform) {
-			RuntimePackage package = RuntimePackages[platform];
+		/// <summary>Choose the exact pinned archive and hash for each runtime flavor.
+		/// The upstream 1.32 mirror is not compatible with the fork's 1.23 C API.</summary>
+		internal static IReadOnlyList<DownloadSource> GetRuntimeSources(string platform, bool directML) {
+			if (directML) {
+				if (platform is not ("win-x64" or "win-arm64"))
+					throw new PlatformNotSupportedException("DirectML runtime is Windows-only.");
+				const string package = "microsoft.ml.onnxruntime.directml";
+				string nupkg = $"{package}.{DirectMLRuntimeVersion}.nupkg";
+				return new DownloadSource[] {
+					new(new Uri($"https://api.nuget.org/v3-flatcontainer/{package}/{DirectMLRuntimeVersion}/{nupkg}"), DirectMLSha256),
+				};
+			}
+			RuntimePackage packageInfo = RuntimePackages[platform];
 			return new DownloadSource[] {
-				new(new Uri($"{MirrorUrl}onnxruntime-{platform}-{RuntimeVersion}.zip"), package.MirrorSha256),
-				new(new Uri($"https://github.com/microsoft/onnxruntime/releases/download/v{RuntimeVersion}/{package.MicrosoftArchive}"), package.MicrosoftSha256),
+				new(new Uri($"https://github.com/microsoft/onnxruntime/releases/download/v{CpuRuntimeVersion}/{packageInfo.MicrosoftArchive}"), packageInfo.Sha256),
 			};
+		}
+
+		internal static (Uri Url, string ArchiveFileName, string? NativeDirectory) GetRuntimeDownloadPlan() {
+			bool directML = UsesDirectMLRuntime;
+			var source = GetRuntimeSources(Platform, directML)[0];
+			return (source.Url, Path.GetFileName(source.Url.LocalPath),
+				directML ? $"runtimes/{Platform}/native" : null);
 		}
 
 		/// <summary>Downloads whatever is missing (runtime and/or model). Safe to call when Ready.</summary>
@@ -393,17 +396,19 @@ namespace VDF.Core.AI {
 
 		static async Task DownloadRuntimeAsync(HttpClient http, IProgress<AiDownloadProgress>? progress, CancellationToken token) {
 			string platform = Platform;
+			bool directML = UsesDirectMLRuntime;
+			string marker = RuntimeVersionMarker;
 			// Per-attempt temp dir: a fixed shared path let two VDF processes (GUI + CLI,
 			// or Web + CLI in one container) clobber each other's in-progress download —
 			// FileShare.None collisions, or one process's cleanup deleting the other's files.
 			string tempRoot = Path.Combine(Path.GetTempPath(), $"VDF.AiDownload.{Guid.NewGuid():N}");
 			Directory.CreateDirectory(tempRoot);
 			try {
-				string archive = await DownloadVerifiedAsync(http, GetRuntimeSources(platform),
+				string archive = await DownloadVerifiedAsync(http, GetRuntimeSources(platform, directML),
 					source => Path.Combine(tempRoot, Path.GetFileName(source.Url.LocalPath)),
 					$"ONNX Runtime {RuntimeVersion}", progress, token);
 				token.ThrowIfCancellationRequested();
-				InstallRuntime(archive, RuntimePackages[platform].Library, AiFolder);
+				InstallRuntime(archive, RuntimePackages[platform].Library, AiFolder, directML ? $"runtimes/{platform}/native" : null, marker);
 			}
 			finally {
 				try { Directory.Delete(tempRoot, true); } catch { }
@@ -415,17 +420,21 @@ namespace VDF.Core.AI {
 		/// Only the one file VDF loads: Microsoft's archives also hold import libraries, debug
 		/// symbols and, on Linux and macOS, the same library under three names.
 		/// </summary>
-		internal static void InstallRuntime(string archivePath, string libraryName, string folder) {
+		internal static void InstallRuntime(string archivePath, string libraryName, string folder, string? nativeDirectory = null, string? runtimeMarker = null) {
 			string extractDir = archivePath + ".extracted";
 			Directory.CreateDirectory(extractDir);
 			ArchiveUtils.Extract(archivePath, extractDir,
-				archivePath.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) ? ArchiveKind.Zip : ArchiveKind.TarGz);
+				archivePath.EndsWith(".tgz", StringComparison.OrdinalIgnoreCase) ? ArchiveKind.TarGz : ArchiveKind.Zip);
 
 			string? Find(params string[] names) => names
 				.SelectMany(name => Directory.EnumerateFiles(extractDir, name, SearchOption.AllDirectories))
 				.FirstOrDefault();
-			string library = Find(libraryName)
+			string library = (nativeDirectory == null ? Find(libraryName) :
+				File.Exists(Path.Combine(extractDir, nativeDirectory, libraryName)) ? Path.Combine(extractDir, nativeDirectory, libraryName) : null)
 				?? throw new IOException($"No {libraryName} in the ONNX Runtime archive ({Path.GetFileName(archivePath)}).");
+
+			if (nativeDirectory != null && !File.Exists(Path.Combine(extractDir, nativeDirectory, "onnxruntime_providers_shared.dll")))
+				throw new IOException("DirectML archive lacks its native provider companion.");
 
 			// Purge any previously installed runtime BEFORE copying: older VDF versions kept
 			// Microsoft's file names, which carry the version (libonnxruntime.so.1.23.2), so
@@ -439,12 +448,17 @@ namespace VDF.Core.AI {
 			}
 
 			File.Copy(library, Path.Combine(folder, libraryName), overwrite: true);
+			// The DirectML package contains an architecture-specific provider companion.
+			if (nativeDirectory != null) {
+				string provider = Path.Combine(extractDir, nativeDirectory, "onnxruntime_providers_shared.dll");
+				File.Copy(provider, Path.Combine(folder, "onnxruntime_providers_shared.dll"), overwrite: true);
+			}
 			foreach (string text in new[] { "LICENSE", "ThirdPartyNotices" }) {
 				string target = $"onnxruntime-{text}.txt";
 				if (Find(target, $"{text}.txt", text) is { } source)
 					File.Copy(source, Path.Combine(folder, target), overwrite: true);
 			}
-			File.WriteAllText(Path.Combine(folder, VersionMarkerFileName), RuntimeVersion);
+			File.WriteAllText(Path.Combine(folder, VersionMarkerFileName), runtimeMarker ?? RuntimeVersionMarker);
 		}
 
 		static async Task DownloadModelAsync(HttpClient http, IProgress<AiDownloadProgress>? progress, CancellationToken token) {
