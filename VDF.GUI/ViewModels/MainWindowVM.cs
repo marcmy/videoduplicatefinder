@@ -453,11 +453,10 @@ namespace VDF.GUI.ViewModels {
 			}
 			catch { Utils.ThumbCacheHelpers.Provider = null; }
 
-			try {
-				File.Delete(Logger.LogFilePath);
-			}
-			catch { }
+			// The fork's resolved state folder can be shared with the CLI/Web UI.
+			// Do not truncate another frontend's log at GUI startup.
 			Logger.Instance.LogEntryAdded += Instance_LogEntryAdded;
+			Logger.Instance.BeginSession("GUI startup");
 
 			Duplicates.CollectionChanged += Duplicates_CollectionChanged;
 			InitAnnouncements();
@@ -684,8 +683,7 @@ namespace VDF.GUI.ViewModels {
 
 		/// <summary>
 		/// Tells the user when startup had to fall back to default settings because the
-		/// settings file was unreadable (#830). Logged again here because the constructor
-		/// deletes log.txt after the settings were loaded.
+		/// settings file was unreadable (#830).
 		/// </summary>
 		public async void NotifyStartupSettingsError() {
 			if (SettingsFile.StartupLoadError is not { } error) return;
@@ -694,6 +692,24 @@ namespace VDF.GUI.ViewModels {
 			while (ApplicationHelpers.MainWindow?.IsVisible != true)
 				await Task.Delay(200);
 			await MessageBoxService.Show(string.Format(App.Lang["Message.SettingsLoadFailed"], error));
+		}
+
+		/// <summary>
+		/// Tells what became of the data that was in the Mac app, and warns of a database folder that
+		/// is still in one.
+		/// </summary>
+		public async void NotifyMacAppData() {
+			var messages = new List<string>(MacAppDataCopy.Messages);
+			if (OperatingSystem.IsMacOS() && MacAppData.IsInsideApp(SettingsFile.Instance.CustomDatabaseFolder))
+				messages.Add(string.Format(App.Lang["MacData.CustomFolderInApp"], Bidi.Isolate(SettingsFile.Instance.CustomDatabaseFolder)));
+			if (MacAppDataCopy.LogText is { } text)
+				Logger.Instance.Info(text);
+			while (messages.Count > 0 && ApplicationHelpers.MainWindow?.IsVisible != true)
+				await Task.Delay(200);
+			foreach (string message in messages) {
+				Logger.Instance.Warn(message);
+				await MessageBoxService.Show(message);
+			}
 		}
 
 		public async void LoadDatabase() {
