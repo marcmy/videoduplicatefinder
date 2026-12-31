@@ -30,6 +30,7 @@ public class ClearCachedMediaDataTests {
 			DateCreated = new DateTime(2024, 1, 1),
 			OsHash = "abc123",
 			AudioFingerprint = new uint[] { 1, 2, 3 },
+			AudioFrameCacheId = Guid.NewGuid(),
 		};
 		entry.Path = TestPaths.Local(@"D:\media\clip.mp4");
 		entry.grayBytes[0.25] = new byte[] { 1, 2 };
@@ -48,6 +49,7 @@ public class ClearCachedMediaDataTests {
 		Assert.Empty(entry.grayBytes);
 		Assert.Empty(entry.PHashes);
 		Assert.Null(entry.AudioFingerprint);
+		Assert.Equal(Guid.Empty, entry.AudioFrameCacheId);
 		Assert.False(entry.HasThubmanilError);
 		Assert.False(entry.HasMetadataError);
 		Assert.False(entry.IsTooDark);

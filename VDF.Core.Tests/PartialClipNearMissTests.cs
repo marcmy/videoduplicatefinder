@@ -427,7 +427,7 @@ public class PartialClipNearMissTests : IDisposable {
 	public void NewSource_IsComparedWithoutReadingTheClipAgain_AlsoAfterTheClipWasRenamed() {
 		uint[] source = RandomBlocks(60);
 		var first = Add("source.mp4", source);
-		var clip = Add("clip.mp4", Excerpt(source, 10, NearMissBits));
+		var clip = Add("clip.mp4", VDF.Core.Chromaprint.ChromaContext.AggregateSeconds(FramesFromHalfASecondBefore(source, 11)));
 		var (engine, read) = ScanWithFrames(_ => FramesFromHalfASecondBefore(source, 11));
 		Assert.Equal("clip.mp4", Assert.Single(read));
 		Assert.Equal(10.5, Assert.Single(engine.Duplicates, d => d.Path == clip.Path).PartialClipOffset.TotalSeconds, tolerance: 0.3);
@@ -451,7 +451,7 @@ public class PartialClipNearMissTests : IDisposable {
 	public void ScanStartedWhileAStoppedOneStillReads_StoresTheAudio() {
 		uint[] source = RandomBlocks(60);
 		Add("source.mp4", source);
-		var clip = Add("clip.mp4", Excerpt(source, 10, NearMissBits));
+		var clip = Add("clip.mp4", VDF.Core.Chromaprint.ChromaContext.AggregateSeconds(FramesFromHalfASecondBefore(source, 11)));
 		var engine = new ScanEngine();
 		engine.Settings.EnablePartialClipDetection = true;
 		engine.Settings.PartialClipSimilarityThreshold = 0.8;
@@ -472,7 +472,7 @@ public class PartialClipNearMissTests : IDisposable {
 		Assert.Contains(engine.Duplicates, d => d.Path == clip.Path);
 		using (File.OpenHandle(AudioFrameStore.FilePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
 		using var store = AudioFrameStore.Open(AudioFrameStore.FilePath)!;
-		Assert.True(store.Contains(clip.AudioFingerprint!));
+		Assert.True(store.Contains(clip.AudioFrameCacheId, clip.AudioFingerprint!));
 	}
 
 	/// <summary>The real queued compare must not acquire or close a stopped worker's frame store.</summary>
@@ -482,7 +482,7 @@ public class PartialClipNearMissTests : IDisposable {
 	public async Task QueuedReplacement_StoresFramesAfterStoppedReaderReleasesStore(bool keepPartial) {
 		uint[] source = RandomBlocks(60);
 		Add("source.mp4", source);
-		var clip = Add("clip.mp4", Excerpt(source, 10, NearMissBits));
+		var clip = Add("clip.mp4", VDF.Core.Chromaprint.ChromaContext.AggregateSeconds(FramesFromHalfASecondBefore(source, 11)));
 		uint[] frames = FramesFromHalfASecondBefore(source, 11);
 		var engine = NewEngine(_ => null);
 		engine.extractShiftedFingerprints = null;
@@ -535,7 +535,7 @@ public class PartialClipNearMissTests : IDisposable {
 		Assert.Contains(engine.Duplicates, d => d.Path == clip.Path);
 		using (File.OpenHandle(AudioFrameStore.FilePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
 		using var store = AudioFrameStore.Open(AudioFrameStore.FilePath)!;
-		Assert.Equal(frames, store.TryGet(clip.AudioFingerprint!));
+		Assert.Equal(frames, store.TryGet(clip.AudioFrameCacheId, clip.AudioFingerprint!));
 	}
 
 	[Theory]
@@ -561,10 +561,10 @@ public class PartialClipNearMissTests : IDisposable {
 	public void ChangedClip_IsReadAgain() {
 		uint[] source = RandomBlocks(60);
 		Add("source.mp4", source);
-		var clip = Add("clip.mp4", Excerpt(source, 10, NearMissBits));
-		ScanWithFrames(_ => RandomBlocks(158));
+		var clip = Add("clip.mp4", VDF.Core.Chromaprint.ChromaContext.AggregateSeconds(FramesFromHalfASecondBefore(source, 11)));
+		ScanWithFrames(_ => FramesFromHalfASecondBefore(source, 11));
 
-		clip.AudioFingerprint = Excerpt(source, 30, NearMissBits);
+		clip.AudioFingerprint = VDF.Core.Chromaprint.ChromaContext.AggregateSeconds(FramesFromHalfASecondBefore(source, 31));
 		var (engine, read) = ScanWithFrames(_ => FramesFromHalfASecondBefore(source, 31));
 
 		Assert.Single(read);
@@ -575,7 +575,7 @@ public class PartialClipNearMissTests : IDisposable {
 	public void ReadCutShort_IsNotStored() {
 		uint[] source = RandomBlocks(60);
 		Add("source.mp4", source);
-		Add("clip.mp4", Excerpt(source, 10, NearMissBits));
+		Add("clip.mp4", VDF.Core.Chromaprint.ChromaContext.AggregateSeconds(FramesFromHalfASecondBefore(source, 11)));
 		ScanWithFrames(_ => FramesFromHalfASecondBefore(source, 11, frames: 60));
 
 		Assert.Single(ScanWithFrames(_ => FramesFromHalfASecondBefore(source, 11)).read);
@@ -584,11 +584,27 @@ public class PartialClipNearMissTests : IDisposable {
 	}
 
 	[Fact]
+	public void CompleteReadWithDifferentAggregate_IsNotCachedOrSettled() {
+		uint[] source = RandomBlocks(60);
+		Add("source.mp4", source);
+		var clip = Add("clip.mp4", Excerpt(source, 10, NearMissBits));
+		uint[] frames = FramesFromHalfASecondBefore(source, 11);
+		Assert.NotEqual(clip.AudioFingerprint, VDF.Core.Chromaprint.ChromaContext.AggregateSeconds(frames));
+		var first = ScanWithFrames(_ => frames);
+		Assert.Single(first.read);
+		Assert.Empty(first.engine.Duplicates);
+		Assert.Equal(Guid.Empty, clip.AudioFrameCacheId);
+		using (var store = AudioFrameStore.Open(AudioFrameStore.FilePath))
+			Assert.Equal(0, store!.Count);
+		Assert.Single(ScanWithFrames(_ => frames).read); // did not settle the old near miss
+	}
+
+	[Fact]
 	public void StoreThatCannotBeOpened_FallsBackToReadingTheClip() {
 		Directory.CreateDirectory(AudioFrameStore.FilePath); // a folder in the file's place
 		uint[] source = RandomBlocks(60);
 		Add("source.mp4", source);
-		Add("clip.mp4", Excerpt(source, 10, NearMissBits));
+		Add("clip.mp4", VDF.Core.Chromaprint.ChromaContext.AggregateSeconds(FramesFromHalfASecondBefore(source, 11)));
 
 		var (engine, read) = ScanWithFrames(_ => FramesFromHalfASecondBefore(source, 11));
 

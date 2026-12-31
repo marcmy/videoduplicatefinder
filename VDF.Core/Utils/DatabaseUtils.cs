@@ -158,8 +158,10 @@ namespace VDF.Core.Utils {
 				// The poisoned signature is an empty-but-not-null fingerprint; reset it to
 				// "not yet extracted" unless another flag legitimately explains the emptiness.
 				if (entry.AudioFingerprint is { Length: 0 } &&
-					!entry.Flags.Any(EntryFlags.NoAudioTrack | EntryFlags.SilentAudioTrack))
+					!entry.Flags.Any(EntryFlags.NoAudioTrack | EntryFlags.SilentAudioTrack)) {
 					entry.AudioFingerprint = null;
+					entry.AudioFrameCacheId = Guid.Empty;
+				}
 				healed++;
 			}
 			// The marker is written by SaveDatabase once the cleared flags are persisted; writing it

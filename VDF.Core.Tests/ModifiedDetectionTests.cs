@@ -54,6 +54,7 @@ public class ModifiedDetectionTests : IDisposable {
 			DateCreated = current.DateCreated.AddHours(-1),
 			DateModified = current.DateModified.AddHours(-1),
 			OsHash = osHash,
+			AudioFrameCacheId = Guid.NewGuid(),
 		};
 		dbEntry.grayBytes[0] = new byte[] { 1, 2, 3 }; // marker: cached analysis present
 		DatabaseUtils.Database.Add(dbEntry);
@@ -75,6 +76,7 @@ public class ModifiedDetectionTests : IDisposable {
 		var kept = EntryInDb(fEntry);
 		Assert.Same(dbEntry, kept);
 		Assert.NotEmpty(kept.grayBytes);
+		Assert.Equal(Guid.Empty, kept.AudioFrameCacheId);
 		// Timestamps refreshed so the next scan doesn't re-verify.
 		Assert.Equal(fEntry.DateCreated, kept.DateCreated);
 		Assert.Equal(fEntry.DateModified, kept.DateModified);
@@ -91,6 +93,7 @@ public class ModifiedDetectionTests : IDisposable {
 		var replaced = EntryInDb(fEntry);
 		Assert.Same(fEntry, replaced);
 		Assert.Empty(replaced.grayBytes);
+		Assert.Equal(Guid.Empty, replaced.AudioFrameCacheId);
 	}
 
 	[Fact]

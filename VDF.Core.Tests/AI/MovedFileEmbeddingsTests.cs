@@ -95,6 +95,7 @@ public sealed class MovedFileEmbeddingsTests : IDisposable {
 	[Fact]
 	public void FileMovedOnDisk_KeepsItsEmbeddings() {
 		var entry = AddScanned("a.mp4", 1);
+		var audioId = entry.AudioFrameCacheId = Guid.NewGuid();
 		SaveEmbeddings((entry, 1));
 		string newPath = Path.Combine(Directory.CreateDirectory(Path.Combine(folder, "sorted")).FullName, "b.mp4");
 		File.Move(entry.Path, newPath);
@@ -103,7 +104,19 @@ public sealed class MovedFileEmbeddingsTests : IDisposable {
 		NextScan();
 
 		Assert.Equal(newPath, entry.Path);
+		Assert.Equal(audioId, entry.AudioFrameCacheId);
 		AssertEmbeddings(entry, 1);
+	}
+
+	[Fact]
+	public void MovedFileWithChangedMtime_DoesNotKeepAudioFrameIdentity() {
+		var entry = AddScanned("a.mp4", 1);
+		entry.AudioFrameCacheId = Guid.NewGuid();
+		string newPath = Path.Combine(folder, "b.mp4");
+		File.Move(entry.Path, newPath);
+		File.SetLastWriteTimeUtc(newPath, Modified.AddHours(1));
+		Assert.True(new ScanEngine().TryRelinkMovedFile(new FileEntry(newPath), ScanEngine.BuildRelinkIndex()));
+		Assert.Equal(Guid.Empty, entry.AudioFrameCacheId);
 	}
 
 	[Fact]

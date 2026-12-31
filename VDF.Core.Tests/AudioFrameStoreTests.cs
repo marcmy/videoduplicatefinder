@@ -32,6 +32,8 @@ public class AudioFrameStoreTests : IDisposable {
 		return Enumerable.Range(0, count).Select(_ => (uint)random.NextInt64(1L << 32)).ToArray();
 	}
 	static uint[] Fingerprint(int seed) => Values(seed, 20);
+	static Guid Owner(int seed) => new(seed, 1, 0, new byte[8]);
+	static (Guid, uint[]) Identity(int seed) => (Owner(seed), Fingerprint(seed));
 	static uint[] Frames(int seed, int count = 160) => Values(1000 + seed, count);
 
 	AudioFrameStore Open() {
@@ -43,7 +45,7 @@ public class AudioFrameStoreTests : IDisposable {
 	void Fill(params int[] seeds) {
 		using var store = Open();
 		foreach (int seed in seeds)
-			store.Put(Fingerprint(seed), Frames(seed));
+			store.Put(Owner(seed), Fingerprint(seed), Frames(seed));
 	}
 
 	[Fact]
@@ -54,7 +56,7 @@ public class AudioFrameStoreTests : IDisposable {
 		using var store = Open();
 		Assert.Equal(3, store.Count);
 		foreach (int seed in new[] { 1, 2, 3 })
-			Assert.Equal(Frames(seed), store.TryGet(Fingerprint(seed)));
+			Assert.Equal(Frames(seed), store.TryGet(Owner(seed), Fingerprint(seed)));
 	}
 
 	/// <summary>More headers than one read of the index fits, and records longer than it.</summary>
@@ -63,12 +65,55 @@ public class AudioFrameStoreTests : IDisposable {
 		int[] counts = Enumerable.Range(0, 300).Select(i => i % 50 == 0 ? 40_000 : 1 + i * 7).ToArray();
 		using (var store = Open())
 			for (int i = 0; i < counts.Length; i++)
-				store.Put(Fingerprint(i), Frames(i, counts[i]));
+				store.Put(Owner(i), Fingerprint(i), Frames(i, counts[i]));
 
 		using var reopened = Open();
 		Assert.Equal(counts.Length, reopened.Count);
 		for (int i = 0; i < counts.Length; i++)
-			Assert.Equal(Frames(i, counts[i]), reopened.TryGet(Fingerprint(i)));
+			Assert.Equal(Frames(i, counts[i]), reopened.TryGet(Owner(i), Fingerprint(i)));
+	}
+
+	[Fact]
+	public void EqualCoarseFingerprints_CannotAliasDifferentOwners() {
+		uint[] first = Frames(9);
+		uint[] second = (uint[])first.Clone();
+		// The swapped frames are in the same one-second bucket; moving its boundary reveals the difference.
+		(second[5], second[12]) = (second[12], second[5]);
+		uint[] fingerprint = VDF.Core.Chromaprint.ChromaContext.AggregateSeconds(first);
+		Assert.Equal(fingerprint, VDF.Core.Chromaprint.ChromaContext.AggregateSeconds(second));
+		Assert.False(first.AsSpan().SequenceEqual(second));
+		var firstShifted = VDF.Core.FFTools.ChromaprintEngine.ShiftedFingerprints(first);
+		var secondShifted = VDF.Core.FFTools.ChromaprintEngine.ShiftedFingerprints(second);
+		Assert.Contains(Enumerable.Range(0, firstShifted.Length), i => !firstShifted[i].AsSpan().SequenceEqual(secondShifted[i]));
+		using (var store = Open()) {
+			store.Put(Owner(1), fingerprint, first);
+			Assert.Null(store.TryGet(Owner(2), fingerprint));
+			Assert.Null(store.TryGet(Guid.Empty, fingerprint));
+			store.Put(Owner(2), fingerprint, second);
+		}
+		using var reopened = Open();
+		Assert.Equal(first, reopened.TryGet(Owner(1), fingerprint));
+		Assert.Equal(second, reopened.TryGet(Owner(2), fingerprint));
+	}
+
+	[Fact]
+	public void LegacyOwnerlessStore_IsNotReused() {
+		// A v1 cache recorded the coarse fingerprint but never its owner.
+		uint[] fingerprint = Fingerprint(1), frames = Frames(1);
+		using (var writer = new BinaryWriter(File.Create(StoreFile))) {
+			writer.Write("VDFAF001"u8);
+			writer.Write(0x4D524641u);
+			writer.Write(fingerprint.Length);
+			writer.Write(PartialClipCache.HashFingerprint(fingerprint));
+			writer.Write(PartialClipCache.HashFingerprint(frames));
+			writer.Write(frames.Length);
+			foreach (uint frame in frames) writer.Write(frame);
+		}
+		using (var store = Open()) {
+			Assert.Equal(0, store.Count);
+			Assert.Null(store.TryGet(Owner(1), Fingerprint(1)));
+		}
+		Assert.Equal("VDFAF002"u8.ToArray(), File.ReadAllBytes(StoreFile));
 	}
 
 	[Fact]
@@ -78,8 +123,8 @@ public class AudioFrameStoreTests : IDisposable {
 		uint[] changed = Fingerprint(1);
 		changed[7] ^= 1;
 
-		Assert.False(store.Contains(changed));
-		Assert.Null(store.TryGet(changed));
+		Assert.False(store.Contains(Owner(1), changed));
+		Assert.Null(store.TryGet(Owner(1), changed));
 	}
 
 	/// <summary>A killed process runs neither Flush nor Dispose.</summary>
@@ -87,7 +132,7 @@ public class AudioFrameStoreTests : IDisposable {
 	public void Put_IsInTheFileAtOnce() {
 		using var store = Open();
 		long before = new FileInfo(StoreFile).Length;
-		store.Put(Fingerprint(1), Frames(1));
+		store.Put(Owner(1), Fingerprint(1), Frames(1));
 		Assert.True(new FileInfo(StoreFile).Length >= before + 160 * sizeof(uint));
 	}
 
@@ -102,12 +147,12 @@ public class AudioFrameStoreTests : IDisposable {
 
 		using (var store = Open()) {
 			Assert.Equal(2, store.Count);
-			Assert.Null(store.TryGet(Fingerprint(3)));
-			store.Put(Fingerprint(4), Frames(4)); // must not land behind the remains
+			Assert.Null(store.TryGet(Owner(3), Fingerprint(3)));
+			store.Put(Owner(4), Fingerprint(4), Frames(4)); // must not land behind the remains
 		}
 		using var reopened = Open();
 		foreach (int seed in new[] { 1, 2, 4 })
-			Assert.Equal(Frames(seed), reopened.TryGet(Fingerprint(seed)));
+			Assert.Equal(Frames(seed), reopened.TryGet(Owner(seed), Fingerprint(seed)));
 	}
 
 	[Fact]
@@ -121,12 +166,12 @@ public class AudioFrameStoreTests : IDisposable {
 		}
 
 		using (var store = Open()) {
-			Assert.Null(store.TryGet(Fingerprint(1)));
-			Assert.Equal(Frames(2), store.TryGet(Fingerprint(2)));
-			store.Put(Fingerprint(1), Frames(1));
+			Assert.Null(store.TryGet(Owner(1), Fingerprint(1)));
+			Assert.Equal(Frames(2), store.TryGet(Owner(2), Fingerprint(2)));
+			store.Put(Owner(1), Fingerprint(1), Frames(1));
 		}
 		using var reopened = Open();
-		Assert.Equal(Frames(1), reopened.TryGet(Fingerprint(1)));
+		Assert.Equal(Frames(1), reopened.TryGet(Owner(1), Fingerprint(1)));
 	}
 
 	[Fact]
@@ -134,7 +179,7 @@ public class AudioFrameStoreTests : IDisposable {
 		File.WriteAllBytes(StoreFile, new byte[] { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 });
 		Fill(1);
 		using var store = Open();
-		Assert.Equal(Frames(1), store.TryGet(Fingerprint(1)));
+		Assert.Equal(Frames(1), store.TryGet(Owner(1), Fingerprint(1)));
 	}
 
 	[Fact]
@@ -148,11 +193,11 @@ public class AudioFrameStoreTests : IDisposable {
 	public void SecondOpen_SharesTheStore_UntilBothAreDone() {
 		var stopped = Open();
 		var next = Open();
-		stopped.Put(Fingerprint(1), Frames(1));
+		stopped.Put(Owner(1), Fingerprint(1), Frames(1));
 		stopped.Dispose();
-		next.Put(Fingerprint(2), Frames(2));
-		Assert.Equal(Frames(1), next.TryGet(Fingerprint(1)));
-		Assert.Equal(Frames(2), next.TryGet(Fingerprint(2)));
+		next.Put(Owner(2), Fingerprint(2), Frames(2));
+		Assert.Equal(Frames(1), next.TryGet(Owner(1), Fingerprint(1)));
+		Assert.Equal(Frames(2), next.TryGet(Owner(2), Fingerprint(2)));
 		next.Dispose();
 
 		using (File.OpenHandle(StoreFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { } // nobody has it open any more
@@ -160,7 +205,7 @@ public class AudioFrameStoreTests : IDisposable {
 		Assert.Equal(2, reopened.Count);
 	}
 
-	const int RecordSize = 28 + 160 * sizeof(uint); // of Frames(seed)
+	const int RecordSize = 44 + 160 * sizeof(uint); // of Frames(seed)
 
 	/// <summary>One damaged spot costs the record it is in, not the hours of audio stored after it.</summary>
 	[Theory]
@@ -184,14 +229,14 @@ public class AudioFrameStoreTests : IDisposable {
 
 		using (var store = Open()) {
 			Assert.Equal(length, new FileInfo(StoreFile).Length);
-			Assert.Null(store.TryGet(Fingerprint(damaged)));
+			Assert.Null(store.TryGet(Owner(damaged), Fingerprint(damaged)));
 			foreach (int seed in seeds.Where(s => s != damaged))
-				Assert.Equal(Frames(seed), store.TryGet(Fingerprint(seed)));
-			store.Put(Fingerprint(damaged), Frames(damaged));
+				Assert.Equal(Frames(seed), store.TryGet(Owner(seed), Fingerprint(seed)));
+			store.Put(Owner(damaged), Fingerprint(damaged), Frames(damaged));
 		}
 		using var reopened = Open();
 		foreach (int seed in seeds)
-			Assert.Equal(Frames(seed), reopened.TryGet(Fingerprint(seed)));
+			Assert.Equal(Frames(seed), reopened.TryGet(Owner(seed), Fingerprint(seed)));
 	}
 
 	/// <summary>The search goes through frames, which can hold any value, and past more than one read of the file.</summary>
@@ -201,9 +246,9 @@ public class AudioFrameStoreTests : IDisposable {
 		for (int i = 0; i < frames.Length; i += 9)
 			frames[i] = 0x4D524641; // the marker
 		using (var store = Open()) {
-			store.Put(Fingerprint(1), frames);
-			store.Put(Fingerprint(2), Frames(2));
-			store.Put(Fingerprint(3), Frames(3));
+			store.Put(Owner(1), Fingerprint(1), frames);
+			store.Put(Owner(2), Fingerprint(2), Frames(2));
+			store.Put(Owner(3), Fingerprint(3), Frames(3));
 		}
 		using (var stream = new FileStream(StoreFile, FileMode.Open)) {
 			stream.Position = 8;
@@ -212,8 +257,8 @@ public class AudioFrameStoreTests : IDisposable {
 
 		using var damaged = Open();
 		Assert.Equal(2, damaged.Count);
-		Assert.Equal(Frames(2), damaged.TryGet(Fingerprint(2)));
-		Assert.Equal(Frames(3), damaged.TryGet(Fingerprint(3)));
+		Assert.Equal(Frames(2), damaged.TryGet(Owner(2), Fingerprint(2)));
+		Assert.Equal(Frames(3), damaged.TryGet(Owner(3), Fingerprint(3)));
 	}
 
 	[Fact]
@@ -221,7 +266,7 @@ public class AudioFrameStoreTests : IDisposable {
 		Fill(1, 2, 3, 4);
 		using var store = Open();
 		var calls = new List<(int, int)>();
-		store.Prune(new[] { Fingerprint(2), Fingerprint(4) }, (done, total) => {
+		store.Prune(new[] { Identity(2), Identity(4) }, (done, total) => {
 			calls.Add((done, total));
 			var flush = new Thread(store.Flush) { IsBackground = true }; // the closing app saves the progress
 			flush.Start();
@@ -230,7 +275,7 @@ public class AudioFrameStoreTests : IDisposable {
 		Assert.Equal(new[] { (0, 2), (1, 2), (2, 2) }, calls);
 
 		calls.Clear();
-		store.Prune(new[] { Fingerprint(2), Fingerprint(4) }, (done, total) => calls.Add((done, total)));
+		store.Prune(new[] { Identity(2), Identity(4) }, (done, total) => calls.Add((done, total)));
 		Assert.Empty(calls);
 	}
 
@@ -240,8 +285,8 @@ public class AudioFrameStoreTests : IDisposable {
 		byte[] before = File.ReadAllBytes(StoreFile);
 		using (var store = Open()) {
 			using var stop = new CancellationTokenSource();
-			store.Prune(new[] { Fingerprint(2), Fingerprint(4) }, (done, _) => { if (done == 1) stop.Cancel(); }, stop.Token);
-			Assert.Equal(Frames(1), store.TryGet(Fingerprint(1)));
+			store.Prune(new[] { Identity(2), Identity(4) }, (done, _) => { if (done == 1) stop.Cancel(); }, stop.Token);
+			Assert.Equal(Frames(1), store.TryGet(Owner(1), Fingerprint(1)));
 		}
 		Assert.Equal(before, File.ReadAllBytes(StoreFile));
 		Assert.Equal(new[] { StoreFile }, Directory.GetFiles(folder));
@@ -252,17 +297,17 @@ public class AudioFrameStoreTests : IDisposable {
 		Fill(1, 2, 3, 4);
 		long before = new FileInfo(StoreFile).Length;
 		using (var store = Open()) {
-			store.Prune(new[] { Fingerprint(2), Fingerprint(4), Fingerprint(99) });
+			store.Prune(new[] { Identity(2), Identity(4), Identity(99) });
 			Assert.Equal(2, store.Count);
 			Assert.True(new FileInfo(StoreFile).Length < before * 0.6);
-			Assert.Equal(Frames(4), store.TryGet(Fingerprint(4)));
-			store.Put(Fingerprint(5), Frames(5));
+			Assert.Equal(Frames(4), store.TryGet(Owner(4), Fingerprint(4)));
+			store.Put(Owner(5), Fingerprint(5), Frames(5));
 		}
 		using var reopened = Open();
 		Assert.Equal(3, reopened.Count);
-		Assert.Null(reopened.TryGet(Fingerprint(1)));
+		Assert.Null(reopened.TryGet(Owner(1), Fingerprint(1)));
 		foreach (int seed in new[] { 2, 4, 5 })
-			Assert.Equal(Frames(seed), reopened.TryGet(Fingerprint(seed)));
+			Assert.Equal(Frames(seed), reopened.TryGet(Owner(seed), Fingerprint(seed)));
 		Assert.Equal(new[] { StoreFile }, Directory.GetFiles(folder));
 	}
 
@@ -273,19 +318,19 @@ public class AudioFrameStoreTests : IDisposable {
 		Fill(seeds);
 		long before = new FileInfo(StoreFile).Length;
 		using var store = Open();
-		store.Prune(seeds.Skip(1).Select(Fingerprint));
+		store.Prune(seeds.Skip(1).Select(Identity));
 		Assert.Equal(before, new FileInfo(StoreFile).Length);
 	}
 
 	[Fact]
 	public void AfterDispose_NothingThrows() {
 		var store = Open();
-		store.Put(Fingerprint(1), Frames(1));
+		store.Put(Owner(1), Fingerprint(1), Frames(1));
 		store.Dispose();
 		store.Flush();
-		store.Put(Fingerprint(2), Frames(2));
-		store.Prune(Array.Empty<uint[]>());
-		Assert.Null(store.TryGet(Fingerprint(1)));
+		store.Put(Owner(2), Fingerprint(2), Frames(2));
+		store.Prune(Array.Empty<(Guid, uint[])>());
+		Assert.Null(store.TryGet(Owner(1), Fingerprint(1)));
 		store.Dispose();
 	}
 }

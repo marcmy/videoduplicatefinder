@@ -694,7 +694,7 @@ namespace VDF.Core {
 		internal long frameStoreSizeWorthAStage = 100L << 20;
 
 		void PruneFrameStore(AudioFrameStore store, CancellationToken ct) =>
-			store.Prune(DatabaseUtils.Database.Where(e => e.AudioFingerprint?.Length > 0).Select(e => e.AudioFingerprint!), (done, total) => {
+			store.Prune(DatabaseUtils.Database.Where(e => e.AudioFingerprint?.Length > 0).Select(e => (e.AudioFrameCacheId, e.AudioFingerprint!)), (done, total) => {
 				if (done == 0)
 					InitProgress(total, T("Scan.Stage.AudioFrames"));
 				else
@@ -1323,6 +1323,9 @@ namespace VDF.Core {
 				if (osHash != null && osHash == dbEntry.OsHash) {
 					// Same bytes, just re-dated: keep the analysis and refresh the timestamps
 					// so the next scan doesn't re-verify.
+					// The fast head/tail hash is not full-content proof for the new frame cache.
+					if (dbEntry.DateModified != fEntry.DateModified)
+						dbEntry.AudioFrameCacheId = Guid.Empty;
 					dbEntry.DateCreated = fEntry.DateCreated;
 					dbEntry.DateModified = fEntry.DateModified;
 				}
@@ -1485,6 +1488,8 @@ namespace VDF.Core {
 			string oldPath = match.Path;
 			DatabaseUtils.Database.Remove(match);
 			match.Path = fEntry.Path;
+			if (match.DateModified != fEntry.DateModified)
+				match.AudioFrameCacheId = Guid.Empty;
 			match.DateCreated = fEntry.DateCreated;
 			match.DateModified = fEntry.DateModified;
 			match.FileSize = fEntry.FileSize;
@@ -1961,6 +1966,7 @@ namespace VDF.Core {
 			return;
 		}
 		// A retry that works must not leave the file marked.
+		entry.AudioFrameCacheId = Guid.Empty;
 		entry.Flags.Set(EntryFlags.AudioFingerprintError, fp == null);
 		if (fp == null) {
 			// null = extraction failed (error or no audio stream)
@@ -1979,7 +1985,8 @@ namespace VDF.Core {
 		}
 		else {
 			entry.AudioFingerprint = fp;
-			frameStore?.Put(fp, frames!);
+			entry.AudioFrameCacheId = Guid.NewGuid();
+			frameStore?.Put(entry.AudioFrameCacheId, fp, frames!);
 		}
 	}
 
@@ -2952,13 +2959,24 @@ namespace VDF.Core {
 		uint[][]? GetShiftedFingerprints(FileEntry clip, AudioFrameStore? frameStore, CancellationToken ct) {
 			if (extractShiftedFingerprints != null)
 				return extractShiftedFingerprints(clip, ct);
-			if (frameStore?.TryGet(clip.AudioFingerprint!) is { } stored)
+			if (frameStore?.TryGet(clip.AudioFrameCacheId, clip.AudioFingerprint!) is { } stored)
 				return ChromaprintEngine.ShiftedFingerprints(stored);
 			if (extractFrameFingerprints(clip, ct) is not { } frames)
 				return null;
 			uint[][] shifted = ChromaprintEngine.ShiftedFingerprints(frames);
-			if (IsCompleteRead(shifted, clip))
-				frameStore?.Put(clip.AudioFingerprint!, frames);
+			if (IsCompleteRead(shifted, clip)) {
+				// A complete read whose aggregate differs may be a changed source. Do not settle
+				// its old pair or store frames against the stale fingerprint.
+				if (!Chromaprint.ChromaContext.AggregateSeconds(frames).AsSpan().SequenceEqual(clip.AudioFingerprint)) {
+					Logger.Instance.Warn($"Partial clip detection: the current audio fingerprint differs from its cached fingerprint: {clip.Path}");
+					return null;
+				}
+				if (frameStore != null) {
+					if (clip.AudioFrameCacheId == Guid.Empty)
+						clip.AudioFrameCacheId = Guid.NewGuid();
+					frameStore.Put(clip.AudioFrameCacheId, clip.AudioFingerprint!, frames);
+				}
+			}
 			return shifted;
 		}
 
@@ -2995,7 +3013,7 @@ namespace VDF.Core {
 			// Reading the file is the cost, as in GatherInfos: by the number of clips the estimate was hours off.
 			// Taken once: a clip that has been read is in the store from then on.
 			var readCost = clips.ToDictionary(c => c.Key, c =>
-				frameStore?.Contains(videos[c.Key].AudioFingerprint!) == true ? 0 : Math.Max(1, videos[c.Key].FileSize >> 20));
+				frameStore?.Contains(videos[c.Key].AudioFrameCacheId, videos[c.Key].AudioFingerprint!) == true ? 0 : Math.Max(1, videos[c.Key].FileSize >> 20));
 			int toRead = readCost.Values.Count(cost => cost > 0);
 			Logger.Instance.Info($"Partial clip detection: {nearMisses.Count} pair(s) just below the threshold, comparing their {clips.Count} clip(s) at sub-second offsets, the audio of {toRead} has to be read again...");
 			InitProgress(clips.Count, T("Scan.Stage.PartialNearMiss"), readCost.Values.Sum());

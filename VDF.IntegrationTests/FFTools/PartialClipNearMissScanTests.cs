@@ -357,7 +357,7 @@ public sealed class PartialClipNearMissScanTests : IDisposable {
 
 			using var store = AudioFrameStore.Open(AudioFrameStore.FilePath)!;
 			Assert.Equal(2, DatabaseUtils.Database.Count);
-			Assert.All(DatabaseUtils.Database, e => Assert.True(store.Contains(e.AudioFingerprint!), Path.GetFileName(e.Path)));
+			Assert.All(DatabaseUtils.Database, e => Assert.True(store.Contains(e.AudioFrameCacheId, e.AudioFingerprint!), Path.GetFileName(e.Path)));
 		}
 		finally {
 			DatabaseUtils.Database.Clear();
@@ -374,7 +374,8 @@ public sealed class PartialClipNearMissScanTests : IDisposable {
 				await ScanFilms(partialClips: true);
 
 			using var store = AudioFrameStore.Open(AudioFrameStore.FilePath)!;
-			Assert.True(store.Contains(Assert.Single(DatabaseUtils.Database).AudioFingerprint!));
+			var entry = Assert.Single(DatabaseUtils.Database);
+			Assert.True(store.Contains(entry.AudioFrameCacheId, entry.AudioFingerprint!));
 		}
 		finally {
 			DatabaseUtils.Database.Clear();

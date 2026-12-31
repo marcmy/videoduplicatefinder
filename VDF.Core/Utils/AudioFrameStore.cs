@@ -26,9 +26,10 @@ namespace VDF.Core.Utils {
 	/// 116 KB per hour of footage would have to be loaded into memory for the few files that need it.
 	/// Here only an index is in memory, and frames are read from the disk one file at a time.
 	///
-	/// Records are looked up by the content of the entry's <see cref="FileEntry.AudioFingerprint"/>:
-	/// one whose fingerprint changed no longer finds its old frames, and one that was renamed, moved
-	/// or relinked still does, without the store having to hear about it.
+	/// Records use a per-entry <see cref="FileEntry.AudioFrameCacheId"/> and the hash/length of the coarse
+	/// fingerprint. Different files may have the same lossy one-second fingerprint but different fine
+	/// frames; only the entry that owns a record can reuse it. Recognized moves with unchanged content
+	/// metadata carry the identity with the database entry. Ownerless v1 records cannot be reused.
 	///
 	/// Records are only ever appended, straight to the file, so whatever ends the process costs at most
 	/// the record being written. The file is rewritten only by <see cref="Prune"/>. Best effort: every
@@ -46,13 +47,14 @@ namespace VDF.Core.Utils {
 			public ulong FingerprintHash;
 			public ulong FramesHash;
 			public int FrameCount;
+			public Guid Owner;
 		}
 
-		readonly record struct Key(ulong FingerprintHash, int FingerprintLength);
+		readonly record struct Key(Guid Owner, ulong FingerprintHash, int FingerprintLength);
 
-		static ReadOnlySpan<byte> Magic => "VDFAF001"u8;
+		static ReadOnlySpan<byte> Magic => "VDFAF002"u8;
 		const uint RecordMarker = 0x4D524641; // "AFRM"
-		const int HeaderSize = 28;
+		const int HeaderSize = 44;
 		const int MaxFrameCount = 1 << 26; // three months of audio
 		internal const string FileName = "AudioFrames.bin";
 
@@ -155,7 +157,7 @@ namespace VDF.Core.Utils {
 					bufferStart = buffered = 0; // the buffer may be behind the record found
 					continue;
 				}
-				index[new Key(header.FingerprintHash, header.FingerprintLength)] = (position, header.FrameCount);
+				index[new Key(header.Owner, header.FingerprintHash, header.FingerprintLength)] = (position, header.FrameCount);
 				searchFrom = position + HeaderSize;
 				end = position = next;
 			}
@@ -215,17 +217,19 @@ namespace VDF.Core.Utils {
 			return total;
 		}
 
-		static Key KeyOf(uint[] fingerprint) => new(PartialClipCache.HashFingerprint(fingerprint), fingerprint.Length);
+		static Key KeyOf(Guid owner, uint[] fingerprint) => new(owner, PartialClipCache.HashFingerprint(fingerprint), fingerprint.Length);
 
-		internal bool Contains(uint[] fingerprint) {
-			Key key = KeyOf(fingerprint);
+		internal bool Contains(Guid owner, uint[] fingerprint) {
+			if (owner == Guid.Empty) return false;
+			Key key = KeyOf(owner, fingerprint);
 			lock (sync)
 				return index.ContainsKey(key);
 		}
 
 		/// <summary>The frames stored for an entry's audio fingerprint; null when there are none or they are damaged.</summary>
-		internal uint[]? TryGet(uint[] fingerprint) {
-			Key key = KeyOf(fingerprint);
+		internal uint[]? TryGet(Guid owner, uint[] fingerprint) {
+			if (owner == Guid.Empty) return null;
+			Key key = KeyOf(owner, fingerprint);
 			lock (sync) {
 				if (file == null || !index.TryGetValue(key, out var record))
 					return null;
@@ -242,10 +246,10 @@ namespace VDF.Core.Utils {
 			}
 		}
 
-		internal void Put(uint[] fingerprint, uint[] frames) {
-			if (frames.Length is 0 or > MaxFrameCount)
+		internal void Put(Guid owner, uint[] fingerprint, uint[] frames) {
+			if (owner == Guid.Empty || frames.Length is 0 or > MaxFrameCount)
 				return;
-			Key key = KeyOf(fingerprint);
+			Key key = KeyOf(owner, fingerprint);
 			byte[] record = new byte[HeaderSize + frames.Length * sizeof(uint)];
 			MemoryMarshal.Write(record, new RecordHeader {
 				Marker = RecordMarker,
@@ -253,6 +257,7 @@ namespace VDF.Core.Utils {
 				FingerprintHash = key.FingerprintHash,
 				FramesHash = PartialClipCache.HashFingerprint(frames),
 				FrameCount = frames.Length,
+				Owner = key.Owner,
 			});
 			MemoryMarshal.AsBytes(frames.AsSpan()).CopyTo(record.AsSpan(HeaderSize));
 			lock (sync) {
@@ -296,8 +301,8 @@ namespace VDF.Core.Utils {
 		/// </summary>
 		/// <param name="onRecord">Called with the records done and their total, first with 0 before the
 		/// rewriting starts. Not called when there is nothing to rewrite.</param>
-		internal void Prune(IEnumerable<uint[]> databaseFingerprints, Action<int, int>? onRecord = null, CancellationToken ct = default) {
-			var known = databaseFingerprints.Select(KeyOf).ToHashSet();
+		internal void Prune(IEnumerable<(Guid Owner, uint[] Fingerprint)> databaseFingerprints, Action<int, int>? onRecord = null, CancellationToken ct = default) {
+			var known = databaseFingerprints.Where(e => e.Owner != Guid.Empty).Select(e => KeyOf(e.Owner, e.Fingerprint)).ToHashSet();
 			lock (sync) {
 				if (file == null)
 					return;
