@@ -20,6 +20,7 @@ using VDF.Core.FFTools;
 using VDF.Core.FFTools.FFmpegNative;
 using VDF.Core.Utils;
 using VDF.IntegrationTests.Fixtures;
+using VDF.TestSupport;
 
 namespace VDF.IntegrationTests.FFTools;
 
@@ -101,6 +102,106 @@ public class VideoStreamDecoderTests {
 		}
 		using var after = new VideoStreamDecoder(_fixture.H264_8bit!);
 		Assert.Equal(alone, after.ThreadCount);
+	}
+
+	// The usual hardware devices; the first that opens on the machine running the tests.
+	static unsafe AVHWDeviceType? AnyHardwareDevice() {
+		foreach (AVHWDeviceType type in new[] { AVHWDeviceType.AV_HWDEVICE_TYPE_D3D11VA, AVHWDeviceType.AV_HWDEVICE_TYPE_DXVA2,
+			AVHWDeviceType.AV_HWDEVICE_TYPE_VIDEOTOOLBOX, AVHWDeviceType.AV_HWDEVICE_TYPE_VAAPI, AVHWDeviceType.AV_HWDEVICE_TYPE_CUDA }) {
+			AVBufferRef* device = null;
+			int ret = ffmpeg.av_hwdevice_ctx_create(&device, type, null, null, 0);
+			ffmpeg.av_buffer_unref(&device);
+			if (ret >= 0)
+				return type;
+		}
+		return null;
+	}
+
+	/// <summary>
+	/// A decoder opened for hardware gets one thread. For a profile the GPU cannot decode it
+	/// silently works in software, and on that one thread took up to eight times as long.
+	/// </summary>
+	[SkippableTheory]
+	[InlineData(0.0)] // found by the first frame: the switch waits for the next position
+	[InlineData(1.0)]
+	public unsafe void HardwareDecoderThatWorksInSoftware_UsesTheCpuCores(double firstPosition) {
+		Skip.If(!_fixture.NativeBindingAvailable, "FFmpeg native libraries not available");
+		Skip.If(!_fixture.FfmpegCliAvailable, _fixture.FfmpegNotFoundReason);
+		Skip.If(Environment.ProcessorCount < 2, "single-core machine");
+		AVHWDeviceType? device = AnyHardwareDevice();
+		Skip.If(device == null, "no hardware decoder on this machine");
+		string file = Path.Combine(_fixture.TempDir, $"h264_444_{Guid.NewGuid():N}.mp4");
+		Skip.If(!TestVideoGenerator.GenerateH264_444(FfmpegEngine.FFmpegPath, file), "H264 4:4:4 test video not generated");
+
+		using var software = new VideoStreamDecoder(file);
+		using (var vsd = new VideoStreamDecoder(file, device!.Value)) {
+			Assert.Equal(1, vsd.ThreadCount);
+			foreach (double position in new[] { firstPosition, 2.0, 3.0, 1.5 }) {
+				Assert.True(vsd.TryDecodeFrame(out AVFrame frame, TimeSpan.FromSeconds(position)));
+				Assert.True(software.TryDecodeFrame(out AVFrame expected, TimeSpan.FromSeconds(position)));
+				Assert.Equal(expected.best_effort_timestamp, frame.best_effort_timestamp);
+				Assert.True(new ReadOnlySpan<byte>(expected.data[0], expected.linesize[0] * expected.height)
+					.SequenceEqual(new ReadOnlySpan<byte>(frame.data[0], frame.linesize[0] * frame.height)), $"other picture at {position}s");
+			}
+			Assert.False(vsd.DecodedOnGpu);
+			Assert.True(vsd.ThreadCount > 1, $"decoder uses {vsd.ThreadCount} thread(s)");
+		}
+	}
+
+	[SkippableFact]
+	public unsafe void UnsupportedHardware_ReopensAtOriginalLeadInAndBatchProducesEachTargetOnce() {
+		Skip.If(!_fixture.NativeBindingAvailable || !_fixture.FfmpegCliAvailable, "FFmpeg not available");
+		Skip.If(Environment.ProcessorCount < 4, "too few cores to distinguish decoder shares");
+		var device = AnyHardwareDevice();
+		Skip.If(device == null, "no hardware decoder on this machine");
+		string file = Path.Combine(_fixture.TempDir, $"offset-h264-444-{Guid.NewGuid():N}.mkv");
+		Skip.If(!TestVideoGenerator.GenerateOffsetH264_444(FfmpegEngine.FFmpegPath, file), "H264 4:4:4 test video not generated");
+		var positions = new[] { TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(3) };
+		long[] expected = new long[positions.Length];
+		using (var software = new VideoStreamDecoder(file)) {
+			Assert.True(software.FormatStartSeconds > 4);
+			for (int i = 0; i < positions.Length; i++) {
+				Assert.True(software.TryDecodeFrame(out var frame, positions[i], out _, TimeSpan.FromSeconds(0.5)));
+				expected[i] = frame.best_effort_timestamp;
+			}
+		}
+		using (var vsd = new VideoStreamDecoder(file, device!.Value)) {
+			Assert.Equal(1, vsd.ThreadCount);
+			for (int i = 0; i < positions.Length; i++) {
+				Assert.True(vsd.TryDecodeFrame(out var frame, positions[i], out _, TimeSpan.FromSeconds(0.5)));
+				Assert.Equal(expected[i], frame.best_effort_timestamp);
+			}
+			Assert.False(vsd.DecodedOnGpu);
+			Assert.True(vsd.ThreadCount > 1);
+			// Reusing a decoder with a clamped-zero exact lead-in must still fail closed.
+			Assert.False(vsd.TryDecodeFrame(out _, TimeSpan.FromSeconds(0.25), out _, TimeSpan.FromSeconds(0.5)));
+		}
+		using (var vsd = new VideoStreamDecoder(file, device!.Value)) {
+			int callbacks = 0;
+			Assert.True(vsd.TryDecodeFrames(positions, (position, frame, _) => {
+				Assert.Equal(positions[callbacks], position);
+				Assert.Equal(expected[callbacks++], frame.best_effort_timestamp);
+			}, out _));
+			Assert.Equal(positions.Length, callbacks);
+			Assert.False(vsd.DecodedOnGpu);
+			Assert.True(vsd.ThreadCount > 1);
+		}
+	}
+
+	/// <summary>A file the GPU does decode keeps its hardware decoder.</summary>
+	[SkippableFact]
+	public void HardwareDecoderThatWorks_IsKept() {
+		Skip.If(!_fixture.NativeBindingAvailable, "FFmpeg native libraries not available");
+		Skip.If(_fixture.H264_8bit == null, "H264 test video not generated");
+		AVHWDeviceType? device = AnyHardwareDevice();
+		Skip.If(device == null, "no hardware decoder on this machine");
+
+		using var vsd = new VideoStreamDecoder(_fixture.H264_8bit!, device!.Value);
+		Assert.True(vsd.TryDecodeFrame(out _, TimeSpan.FromSeconds(0.5)));
+		Skip.If(!vsd.DecodedOnGpu, "the hardware decoder of this machine does not take the test video");
+		Assert.True(vsd.TryDecodeFrame(out AVFrame second, TimeSpan.FromSeconds(1.5)));
+		Assert.Equal(1, vsd.ThreadCount);
+		Assert.Equal(320, second.width);
 	}
 
 	[SkippableFact]

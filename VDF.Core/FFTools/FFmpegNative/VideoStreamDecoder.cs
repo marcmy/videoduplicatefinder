@@ -1,4 +1,4 @@
-// /*
+﻿// /*
 //     Copyright (C) 2026 0x90d
 //     This file is part of VideoDuplicateFinder
 //     VideoDuplicateFinder is free software: you can redistribute it and/or modify
@@ -52,6 +52,8 @@ namespace VDF.Core.FFTools.FFmpegNative {
 		private long _deadlineTicks;
 		static int s_openSoftwareDecoders;
 		bool _sharesCores;
+		readonly bool _isImage;
+		bool _hardwareUnused;
 		// A zero-offset exact lead-in is valid only before any decoding or seeking.
 		bool _positionedDecoder;
 
@@ -62,7 +64,7 @@ namespace VDF.Core.FFTools.FFmpegNative {
 
 			// Set up an interrupt callback so FFmpeg aborts blocking I/O when the
 			// timeout expires.  This lets Dispose() run normally and release the
-			// file handle — unlike killing a thread, which would leak it.
+			// file handle â€” unlike killing a thread, which would leak it.
 			// A stall budget per I/O operation, with a separate upper bound per position.
 			_timeoutTicks = (long)(timeoutMs / 1000.0 * Stopwatch.Frequency);
 			_positionTimeoutTicks = (long)(positionTimeoutMs / 1000.0 * Stopwatch.Frequency);
@@ -91,30 +93,8 @@ namespace VDF.Core.FFTools.FFmpegNative {
 				if (i != _streamIndex)
 					_pFormatContext->streams[i]->discard = AVDiscard.AVDISCARD_ALL;
 			}
-			_pCodecContext = ffmpeg.avcodec_alloc_context3(codec);
-			if (_pCodecContext == null)
-				throw new FFInvalidExitCodeException("Failed to allocate AVCodecContext.");
-			if (HWDeviceType != AVHWDeviceType.AV_HWDEVICE_TYPE_NONE) {
-				// D3D11VA decoders share one device (see SharedHardwareDevice); the context
-				// owns this reference and avcodec_free_context releases it.
-				_pCodecContext->hw_device_ctx = SharedHardwareDevice.Acquire(HWDeviceType);
-			}
-			ffmpeg.avcodec_parameters_to_context(_pCodecContext, _pFormatContext->streams[_streamIndex]->codecpar).ThrowExceptionIfError("avcodec_parameters_to_context");
-			if (HWDeviceType != AVHWDeviceType.AV_HWDEVICE_TYPE_NONE &&
-				ShouldAllowHardwareProfileMismatch(_pCodecContext->codec_id, _pCodecContext->profile))
-				_pCodecContext->hwaccel_flags |= ffmpeg.AV_HWACCEL_FLAG_ALLOW_PROFILE_MISMATCH;
-			// Native software decoders share CPU cores rather than allocating all cores per file.
-			int threads = 1;
-			if (HWDeviceType == AVHWDeviceType.AV_HWDEVICE_TYPE_NONE && !Utils.FileUtils.IsImageFile(url)) {
-				_sharesCores = true;
-				threads = SoftwareDecodeThreads(Interlocked.Increment(ref s_openSoftwareDecoders), Environment.ProcessorCount);
-			}
-			_pCodecContext->thread_count = threads;
-			ResetTimeout();
-			int openCodecRet = ffmpeg.avcodec_open2(_pCodecContext, codec, null);
-			if (openCodecRet < 0)
-				ReleaseCoreShare();
-			openCodecRet.ThrowExceptionIfError("avcodec_open2");
+			_isImage = Utils.FileUtils.IsImageFile(url);
+			OpenCodec(codec, HWDeviceType);
 
 			CodecName = ffmpeg.avcodec_get_name(codec->id);
 			AVCodecParameters* codecpar = _pFormatContext->streams[_streamIndex]->codecpar;
@@ -127,7 +107,7 @@ namespace VDF.Core.FFTools.FFmpegNative {
 			if (FrameSize.Width <= 0 || FrameSize.Height <= 0)
 				throw new FFInvalidExitCodeException($"Invalid frame dimensions {FrameSize.Width}x{FrameSize.Height}.");
 			// For HW decode we intentionally defer the source pixel format until the
-			// first frame has been downloaded with av_hwframe_transfer_data — only then
+			// first frame has been downloaded with av_hwframe_transfer_data â€” only then
 			// do we know the real sw_format (e.g. P010LE for 10-bit HEVC vs NV12 for
 			// 8-bit). Guessing before decode breaks 10-bit content.
 			PixelFormat = HWDeviceType == AVHWDeviceType.AV_HWDEVICE_TYPE_NONE
@@ -141,6 +121,54 @@ namespace VDF.Core.FFTools.FFmpegNative {
 			_pFrame = ffmpeg.av_frame_alloc();
 			if (_pFrame == null)
 				throw new FFInvalidExitCodeException("Failed to allocate AVFrame.");
+		}
+
+		void OpenCodec(AVCodec* codec, AVHWDeviceType deviceType) {
+			_pCodecContext = ffmpeg.avcodec_alloc_context3(codec);
+			if (_pCodecContext == null)
+				throw new FFInvalidExitCodeException("Failed to allocate AVCodecContext.");
+			if (deviceType != AVHWDeviceType.AV_HWDEVICE_TYPE_NONE) {
+				// D3D11VA decoders share one device (see SharedHardwareDevice); the context
+				// owns this reference and avcodec_free_context releases it.
+				_pCodecContext->hw_device_ctx = SharedHardwareDevice.Acquire(deviceType);
+			}
+			ffmpeg.avcodec_parameters_to_context(_pCodecContext, _pFormatContext->streams[_streamIndex]->codecpar).ThrowExceptionIfError("avcodec_parameters_to_context");
+			if (deviceType != AVHWDeviceType.AV_HWDEVICE_TYPE_NONE &&
+				ShouldAllowHardwareProfileMismatch(_pCodecContext->codec_id, _pCodecContext->profile))
+				_pCodecContext->hwaccel_flags |= ffmpeg.AV_HWACCEL_FLAG_ALLOW_PROFILE_MISMATCH;
+			// Native software decoders share CPU cores rather than allocating all cores per file.
+			int threads = 1;
+			if (deviceType == AVHWDeviceType.AV_HWDEVICE_TYPE_NONE && !_isImage) {
+				_sharesCores = true;
+				threads = SoftwareDecodeThreads(Interlocked.Increment(ref s_openSoftwareDecoders), Environment.ProcessorCount);
+			}
+			_pCodecContext->thread_count = threads;
+			ResetTimeout();
+			int openCodecRet = ffmpeg.avcodec_open2(_pCodecContext, codec, null);
+			if (openCodecRet < 0)
+				ReleaseCoreShare();
+			openCodecRet.ThrowExceptionIfError("avcodec_open2");
+		}
+
+		// Reopen only before a seek; otherwise a new codec would lose reference frames.
+		void ReopenInSoftware() {
+			_hardwareUnused = false;
+			AVCodec* codec = _pCodecContext->codec;
+			AVCodecContext* old = _pCodecContext;
+			_pCodecContext = null;
+			ffmpeg.avcodec_free_context(&old);
+			OpenCodec(codec, AVHWDeviceType.AV_HWDEVICE_TYPE_NONE);
+		}
+
+		void ObserveDecodedFrame() {
+			if (_pCodecContext->hw_device_ctx == null)
+				return;
+			if (IsHardwareFrame(*_pFrame)) {
+				DecodedOnGpu = true;
+				_hardwareUnused = false;
+			}
+			else if (!DecodedOnGpu)
+				_hardwareUnused = true;
 		}
 
 		public string CodecName { get; }
@@ -408,8 +436,8 @@ namespace VDF.Core.FFTools.FFmpegNative {
 
 		/// <summary>
 		/// FFmpeg's DXVA2/D3D11VA hwaccel accepts H.264 only as Constrained Baseline, Main or High
-		/// and rejects plain Baseline (constraint_set1 = 0) — the profile many phone and hardware
-		/// encoders write — so those files failed hwaccel setup and silently decoded on the CPU.
+		/// and rejects plain Baseline (constraint_set1 = 0) â€” the profile many phone and hardware
+		/// encoders write â€” so those files failed hwaccel setup and silently decoded on the CPU.
 		/// The features that distinguish plain Baseline (FMO, ASO, redundant slices) are virtually
 		/// never used outside conformance streams; GPU decode of such files is bit-identical to
 		/// the software decoder. Extended profile and other codecs keep the strict check.
@@ -437,7 +465,7 @@ namespace VDF.Core.FFTools.FFmpegNative {
 		/// is decoded (often 100+ frames per sample). A non-reference frame whose timestamp
 		/// is before the target can never be returned (only frames at/after the target are)
 		/// and no other frame depends on it, so the decoder may skip it outright. This is
-		/// lossless — the returned frame is identical — and with a typical B-frame GOP it
+		/// lossless â€” the returned frame is identical â€” and with a typical B-frame GOP it
 		/// removes a large share of the decode work on both hardware and CPU decoders.
 		/// Packets at/after the target (or without a timestamp) are always fully decoded.
 		/// </summary>
@@ -553,8 +581,11 @@ namespace VDF.Core.FFTools.FFmpegNative {
 				return false;
 			}
 			_positionedDecoder = true;
-			if (seekOffset > 0)
+			if (seekOffset > 0) {
+				if (_hardwareUnused)
+					ReopenInSoftware();
 				SeekTo(startPts + seekOffset, out seekMs);
+			}
 
 			// Decode forward from keyframe until we reach the target PTS.
 			// Cap iterations to prevent infinite loops on corrupt files.
@@ -679,12 +710,26 @@ namespace VDF.Core.FFTools.FFmpegNative {
 				if (recvErr < 0)
 					recvErr.ThrowExceptionIfError("avcodec_receive_frame while decoding single frame");
 
+				ObserveDecodedFrame();
 				if (FrameSatisfiesTarget(GetFrameTimestamp(_pFrame), targetPts)) {
 					foundTargetFrame = true;
 					break;
 				}
 
 				ffmpeg.av_frame_unref(_pFrame);
+				if (_hardwareUnused && seekOffset > 0) {
+					// Repeat the ORIGINAL seek (including exact lead-in), never the target.
+					// Do not extend the position deadline or carry input/drain state over.
+					ffmpeg.av_packet_unref(_pPacket);
+					ReopenInSoftware();
+					SeekTo(startPts + seekOffset, out long retrySeekMs);
+					seekMs += retrySeekMs;
+					packetPending = false;
+					demuxExhausted = false;
+					draining = false;
+					needInput = true;
+					continue;
+				}
 				// More output may be ready from the same packet: keep receiving first.
 				needInput = false;
 			}
@@ -727,6 +772,8 @@ namespace VDF.Core.FFTools.FFmpegNative {
 			for (int i = 0; i < sortedPositions.Count; i++)
 				targetPts[i] = startPts + ToStreamPts(sortedPositions[i]);
 
+			if (_hardwareUnused)
+				ReopenInSoftware();
 			SeekTo(targetPts[0], out seekMs);
 
 			int targetIndex = 0;
@@ -740,10 +787,18 @@ namespace VDF.Core.FFTools.FFmpegNative {
 					if (error == ffmpeg.AVERROR_EOF) {
 						if (DrainDecoder(sortedPositions, targetPts, handleFrame, ref targetIndex, decodeSw, seekMs, transferMode))
 							return true;
+						if (_hardwareUnused && targetIndex == 0) {
+							RestartBatchInSoftware(targetPts[0], ref seekMs);
+							break;
+						}
 						return false;
 					}
 					error.ThrowExceptionIfError("av_read_frame while decoding graybyte batch");
 				} while (_pPacket->stream_index != _streamIndex);
+				// The EOF path may have reopened the codec and sought back to the
+				// original batch start. Read a new packet instead of sending stale input.
+				if (error == ffmpeg.AVERROR_EOF)
+					continue;
 
 				try {
 					ApplySkipPolicyForPacket(targetPts[targetIndex]);
@@ -756,9 +811,20 @@ namespace VDF.Core.FFTools.FFmpegNative {
 
 				if (DrainReceivedFrames(sortedPositions, targetPts, handleFrame, ref targetIndex, decodeSw, seekMs, transferMode))
 					return true;
+				if (_hardwareUnused && targetIndex == 0)
+					RestartBatchInSoftware(targetPts[0], ref seekMs);
 			}
 
 			return true;
+		}
+
+		void RestartBatchInSoftware(long originalSeekPts, ref long seekMs) {
+			ffmpeg.av_packet_unref(_pPacket);
+			ffmpeg.av_frame_unref(_pFrame);
+			ffmpeg.av_frame_unref(_pReceivedFrame);
+			ReopenInSoftware();
+			SeekTo(originalSeekPts, out long retrySeekMs);
+			seekMs += retrySeekMs;
 		}
 
 		bool DrainDecoder(IReadOnlyList<TimeSpan> sortedPositions, long[] targetPts, Action<TimeSpan, AVFrame, DecodedFrameTiming> handleFrame, ref int targetIndex, Stopwatch decodeSw, long seekMs, FrameTransferMode transferMode) {
@@ -777,6 +843,12 @@ namespace VDF.Core.FFTools.FFmpegNative {
 					return false;
 				error.ThrowExceptionIfError("avcodec_receive_frame while draining decoder");
 
+				ObserveDecodedFrame();
+				// Let the caller restart before delivering any callbacks, never mid-batch.
+				if (_hardwareUnused && targetIndex == 0) {
+					ffmpeg.av_frame_unref(_pFrame);
+					return false;
+				}
 				long framePts = GetFrameTimestamp(_pFrame);
 				if (FrameSatisfiesTarget(framePts, targetPts[targetIndex])) {
 					long decodeMs = decodeSw.ElapsedMilliseconds;

@@ -1089,7 +1089,7 @@ namespace VDF.Core.FFTools {
 			psi.ArgumentList.Add("-nostdin");
 
 			if (!isGrayByte && hardwarePolicy == "unresolved")
-				hardwarePolicy = GetHardwarePolicy(GetConfiguredHardwareDeviceType(enableHardwareAcceleration), enableHardwareAcceleration);
+				hardwarePolicy = !enableHardwareAcceleration ? "disabled-for-call" : ShouldUseHwaccelArgument(settings.SoftwareDecodeOnly) ? "requested" : "configured-off";
 			bool processAttemptedHardware = enableHardwareAcceleration && ShouldUseHwaccelArgument(settings.SoftwareDecodeOnly);
 			if (processAttemptedHardware) {
 				psi.ArgumentList.Add("-hwaccel");
