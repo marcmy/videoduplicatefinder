@@ -145,13 +145,32 @@ public sealed class ResultsPathStatusTests : IDisposable {
 			vm.RebuildResultsList();
 			foreach (var item in gone) File.Delete(item.ItemInfo.Path);
 			int active = 0;
+			int entered = 0;
+			using var overlap = new ManualResetEventSlim();
 			var atOnce = new ConcurrentBag<int>();
 			vm.IsNetworkDrive = _ => network;
 			vm.RememberedFileExists = path => {
-				atOnce.Add(Interlocked.Increment(ref active));
-				Thread.Sleep(10);
-				Interlocked.Decrement(ref active);
-				return File.Exists(path);
+				int concurrent = Interlocked.Increment(ref active);
+				atOnce.Add(concurrent);
+				int ordinal = Interlocked.Increment(ref entered);
+				try {
+					if (several) {
+						if (concurrent > 1)
+							overlap.Set();
+						// Keep the first request in flight until a second actually runs.
+						// A tiny sleep wasn't enough for a busy runner to schedule a worker;
+						// a real regression to sequential network IO fails the bounded wait.
+						if (ordinal == 1)
+							Assert.True(overlap.Wait(TimeSpan.FromSeconds(10)), "a second concurrent network request never started");
+					}
+					// Still exercise the upper bound with brief work on all callbacks;
+					// observing the required overlap no longer depends on this delay.
+					Thread.Sleep(10);
+					return File.Exists(path);
+				}
+				finally {
+					Interlocked.Decrement(ref active);
+				}
 			};
 
 			vm.RebuildResultsList();
