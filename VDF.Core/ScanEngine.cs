@@ -546,9 +546,9 @@ namespace VDF.Core {
 				}
 				if (!stopped || keepPartial) {
 					if (keepPartial)
-						RunCompare(continuesSearch: false, finishingStoppedScan: true);
+						await RunCompare(continuesSearch: false, finishingStoppedScan: true);
 					else if (searchAndCompare)
-						RunCompare(continuesSearch: true);
+						await RunCompare(continuesSearch: true);
 					else
 						isScanning = false; // search-only: no StartCompare to clear it
 				}
@@ -583,10 +583,10 @@ namespace VDF.Core {
 		}
 
 
-		public void StartCompare() => RunCompare(continuesSearch: false);
+		public async void StartCompare() => await RunCompare(continuesSearch: false);
 
 		/// <summary>Test hook: the compare that finishes a search stopped while fingerprinting.</summary>
-		internal void StartCompareFinishingStoppedScan() => RunCompare(continuesSearch: false, finishingStoppedScan: true);
+		internal async void StartCompareFinishingStoppedScan() => await RunCompare(continuesSearch: false, finishingStoppedScan: true);
 
 		/// <param name="finishingStoppedScan">
 		/// The user stopped the search while fingerprinting and wants the results found so far:
@@ -595,7 +595,7 @@ namespace VDF.Core {
 		/// a fresh, uncancelled token, so without this they would all run, one phase after
 		/// another, after the user pressed Stop.
 		/// </param>
-		async void RunCompare(bool continuesSearch, bool finishingStoppedScan = false) {
+		internal async Task RunCompare(bool continuesSearch, bool finishingStoppedScan = false) {
 			CancellationTokenSource? scan = null;
 			try {
 				// Standalone compare runs (GUI compare-only rescan, CLI compare command) get
@@ -614,16 +614,24 @@ namespace VDF.Core {
 					ElapsedTimer.Start();
 				}
 				await Task.Run(PrepareCompareEntries);
+				if (IsReplaced(scan))
+					return;
 				Logger.Instance.Info(T("Log.ScanForDuplicates"));
 				// No token on Task.Run: each pass observes the token itself. A token here only
 				// turns a Stop landing between the guard and the start into a
 				// TaskCanceledException, which would discard results a stopped scan may keep.
 				if (!scan.IsCancellationRequested)
 					await Task.Run(ScanForDuplicates);
+				if (IsReplaced(scan))
+					return;
 				if (finishingStoppedScan)
 					Logger.Instance.Info("Scan was stopped: skipping the partial-clip, AI partial and track-language passes.");
 				else
-					await RunFollowUpPasses();
+					await RunFollowUpPasses(scan);
+				// A replacement owns the engine's results, timers, saves and terminal events.
+				// Do not apply this scan's KeepPartialResultsOnStop decision to the new scan.
+				if (IsReplaced(scan))
+					return;
 				if (scan.IsCancellationRequested) {
 					// The passes swallow their internal OperationCanceledExceptions, so a
 					// Stop pressed during any of them would otherwise fall through to
@@ -659,22 +667,30 @@ namespace VDF.Core {
 		internal int FollowUpPassInvocations { get; private set; }
 
 		/// <summary>The passes after the duplicate compare; each one honours Stop itself.</summary>
-		async Task RunFollowUpPasses() {
+		async Task RunFollowUpPasses(CancellationTokenSource scan) {
 			FollowUpPassInvocations++;
-			if (!cancelationTokenSource.IsCancellationRequested && Settings.EnablePartialClipDetection)
-				await Task.Run(ScanForPartialDuplicates);
+			// Each pass also checks the captured cancellation source when the scheduled
+			// delegate actually starts; the engine may have a new source by then.
+			async Task RunPass(Action pass) {
+				if (!scan.IsCancellationRequested && !IsReplaced(scan))
+					await Task.Run(() => {
+						if (!scan.IsCancellationRequested && !IsReplaced(scan))
+							pass();
+					});
+			}
+			if (Settings.EnablePartialClipDetection)
+				await RunPass(ScanForPartialDuplicates);
 			// After the audio pass: videos it already grouped are excluded, the visual
 			// pass only adds pairs audio could not see (no/replaced audio, music-only).
-			if (!cancelationTokenSource.IsCancellationRequested && Settings.EnableAiPartialDetection)
-				await Task.Run(ScanForPartialDuplicatesVisual);
-			if (!cancelationTokenSource.IsCancellationRequested)
-				await Task.Run(BackfillTrackLanguages);
+			if (Settings.EnableAiPartialDetection)
+				await RunPass(ScanForPartialDuplicatesVisual);
+			await RunPass(BackfillTrackLanguages);
 		}
 
 		/// <summary>
-		/// Whether another scan has started since <paramref name="scan"/> did. <see cref="Stop"/> reports
-		/// the end while the threads are still finishing, so the next scan can start before the stopped one
-		/// has ended. What is shared belongs to the new one from then on: its state, its saves, its results
+		/// Whether another scan has started since <paramref name="scan"/> did. A caller may start a new
+		/// scan while the stopped one's threads are still finishing. What is shared belongs to the new one
+		/// from then on: its state, its saves, its results
 		/// and the events that tell how it ends.
 		/// </summary>
 		bool IsReplaced(CancellationTokenSource? scan) => scan != null && !ReferenceEquals(scan, cancelationTokenSource);
@@ -2730,7 +2746,6 @@ namespace VDF.Core {
 					Volatile.Write(ref sourceDone[i], true);
 					PartialSourceDone?.Invoke(i);
 				});
-			PartialPairsComputed = pairsComputed;
 
 			// Derived from the computed pairs: a shared counter bumped for every cached pair would
 			// contend across threads over billions of pairs.
@@ -2749,6 +2764,7 @@ namespace VDF.Core {
 
 			if (IsReplaced(scan))
 				return;
+			PartialPairsComputed = pairsComputed;
 			// Its saves go to the complete cache, where every pair counts as compared: after a Stop that
 			// would hide the matches of all pairs that were not.
 			var (recheckedMatches, _) = RecheckNearMisses(videos, complete ? nearMisses : [], simThreshold, (found, open) =>

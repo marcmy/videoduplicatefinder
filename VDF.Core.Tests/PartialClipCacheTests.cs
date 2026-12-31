@@ -567,16 +567,22 @@ public class PartialClipCacheTests : IDisposable {
 	}
 
 	/// <summary>
-	/// Stop reports the end at once, so the next scan can start while a thread of the stopped one is still
-	/// busy. When that one ends, the running scan keeps its saves and nobody is told that it is over.
+	/// The fork waits for live workers to finish before reporting a stopped scan's terminal event.
+	/// If a caller starts another scan first, the superseded scan must not publish a terminal event,
+	/// change the new scan's partial-results flag, or clear its progress saves.
 	/// </summary>
-	[Fact]
-	public async Task StoppedScanEndingLate_LeavesTheRunningScanAlone() {
+	[Theory]
+	[InlineData(false)]
+	[InlineData(true)]
+	public async Task StoppedScanEndingLate_LeavesTheRunningScanAlone(bool keepPartial) {
 		AddRandomLibrary(10, 14);
 		var expected = RunWithoutCache();
 		File.Delete(CacheFile);
 
-		var engine = NewEngine(s => s.CustomDatabaseFolder = dbFolder);
+		var engine = NewEngine(s => {
+			s.CustomDatabaseFolder = dbFolder;
+			s.KeepPartialResultsOnStop = keepPartial;
+		});
 		engine.Settings.MatchingMaxDegreeOfParallelism = 1;
 		using ManualResetEventSlim oldBusy = new(), oldGoesOn = new(), newBusy = new(), newGoesOn = new();
 		int calls = 0;
@@ -589,19 +595,21 @@ public class PartialClipCacheTests : IDisposable {
 		int aborted = 0, done = 0;
 		engine.ScanAborted += (_, _) => Interlocked.Increment(ref aborted);
 		engine.ScanDone += (_, _) => Interlocked.Increment(ref done);
+		Task oldScan = Task.CompletedTask, newScan = Task.CompletedTask;
 		try {
-			engine.StartCompare();
+			oldScan = engine.RunCompare(continuesSearch: false);
 			Assert.True(oldBusy.Wait(TimeSpan.FromSeconds(30)));
 			engine.Stop();
-			engine.StartCompare();
+			Assert.Equal((0, 0), (aborted, done)); // a live Stop is not a terminal event
+			newScan = engine.RunCompare(continuesSearch: false);
 			Assert.True(newBusy.Wait(TimeSpan.FromSeconds(30)));
 
 			oldGoesOn.Set();
-			Assert.True(SpinWait.SpinUntil(() => File.Exists(InterruptedFile), TimeSpan.FromSeconds(30))); // it still saves what it did
-			await Task.Delay(500);
-
-			Assert.Equal(1, aborted); // by Stop
-			Assert.Equal(0, done);
+			// Await the old comparison's actual return, not an arbitrary delay.
+			await oldScan.WaitAsync(TimeSpan.FromSeconds(30));
+			Assert.True(File.Exists(InterruptedFile)); // it still saves what it did
+			Assert.Equal((0, 0), (aborted, done)); // the superseded scan must remain silent
+			Assert.False(engine.ResultsArePartial);
 			Assert.True(engine.IsScanRunning);
 			File.Delete(InterruptedFile);
 			engine.SaveProgress();
@@ -610,9 +618,11 @@ public class PartialClipCacheTests : IDisposable {
 		finally {
 			oldGoesOn.Set();
 			newGoesOn.Set();
+			await Task.WhenAll(oldScan, newScan).WaitAsync(TimeSpan.FromSeconds(30));
 		}
-		Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref done) + Volatile.Read(ref aborted) > 1, TimeSpan.FromSeconds(30)));
-		Assert.Equal((1, 1), (aborted, done));
+		Assert.Equal((0, 1), (aborted, done));
+		Assert.False(engine.ResultsArePartial);
+		Assert.False(engine.IsScanRunning);
 		Assert.Equal(expected.result, Normalize(engine));
 	}
 

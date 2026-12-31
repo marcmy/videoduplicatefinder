@@ -77,6 +77,73 @@ class ReviewedResolutionTests(unittest.TestCase):
                     'result': resolutions.blob_sha(expected)}
             self.assertEqual(resolutions.render_resolution('', rule, root), expected)
 
+    def test_take_side_leaves_modified_deleted_path_for_review(self):
+        # Simulate the actual git index stages of the failed refresh; no fake
+        # "theirs" content, silent deletion, or exception on missing stage.
+        for absent in ("ours", "theirs"):
+            with self.subTest(absent=absent), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                def git(*args, check=True):
+                    return subprocess.run(["git", "-C", directory, *args], check=check,
+                                          capture_output=True, text=True)
+                git("init", "--quiet", "--initial-branch=master")
+                git("config", "user.name", "Resolution tests")
+                git("config", "user.email", "tests@example.invalid")
+                target = root / "example.txt"
+                target.write_bytes(b"base\n")
+                git("add", ".")
+                git("commit", "--quiet", "-m", "base")
+                git("checkout", "--quiet", "-b", "fork")
+                if absent == "ours":
+                    git("rm", "example.txt")
+                else:
+                    target.write_bytes(b"fork\n")
+                    git("add", "example.txt")
+                git("commit", "--quiet", "-m", "fork")
+                git("checkout", "--quiet", "master")
+                if absent == "theirs":
+                    git("rm", "example.txt")
+                else:
+                    target.write_bytes(b"master\n")
+                    git("add", "example.txt")
+                git("commit", "--quiet", "-m", "upstream")
+                git("checkout", "--quiet", "fork")
+                self.assertNotEqual(git("merge", "master", check=False).returncode, 0)
+                index_before = git("ls-files", "-u").stdout
+                self.assertTrue(index_before)
+                before = target.read_bytes()
+                self.assertFalse(resolutions.take_side(root, absent, "example.txt"))
+                self.assertEqual(index_before, git("ls-files", "-u").stdout)
+                self.assertEqual(target.read_bytes(), before)
+
+    def test_take_side_preserves_explicit_authoritative_content(self):
+        for side in ("ours", "theirs"):
+            with self.subTest(side=side), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                def git(*args, check=True):
+                    return subprocess.run(["git", "-C", directory, *args], check=check,
+                                          capture_output=True, text=True)
+                git("init", "--quiet", "--initial-branch=master")
+                git("config", "user.name", "Resolution tests")
+                git("config", "user.email", "tests@example.invalid")
+                target = root / "example.txt"
+                target.write_bytes(b"base\n")
+                git("add", ".")
+                git("commit", "--quiet", "-m", "base")
+                git("checkout", "--quiet", "-b", "fork")
+                target.write_bytes(b"fork\n")
+                git("commit", "--quiet", "-am", "fork")
+                git("checkout", "--quiet", "master")
+                target.write_bytes(b"master\n")
+                git("commit", "--quiet", "-am", "upstream")
+                git("checkout", "--quiet", "fork")
+                self.assertNotEqual(git("merge", "master", check=False).returncode, 0)
+                self.assertTrue(resolutions.take_side(root, side, "example.txt"))
+                self.assertFalse(git("ls-files", "-u").stdout)
+                # Git may use CRLF in the work tree on Windows; inspect staged canonical bytes.
+                self.assertEqual(git("show", ":example.txt").stdout,
+                                 "fork\n" if side == "ours" else "master\n")
+
     def test_changed_input_blobs_stay_unmerged(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
