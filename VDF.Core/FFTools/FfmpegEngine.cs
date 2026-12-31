@@ -782,14 +782,20 @@ namespace VDF.Core.FFTools {
 		internal static byte[]?[] GetGrayFrames(string filePath, IReadOnlyList<double> positionsSeconds, bool extendedLogging, string? hardwareCodecName = null) =>
 			GetGrayFrames(filePath, positionsSeconds, extendedLogging, out _, hardwareCodecName);
 
-		internal static byte[]?[] GetGrayFrames(string filePath, IReadOnlyList<double> positionsSeconds, bool extendedLogging, out GrayFrameSource source) =>
-			GetGrayFrames(filePath, positionsSeconds, extendedLogging, out source, null);
+		/// <param name="source">How the frames were decoded: native and process output differ
+		/// slightly, so a result computed from them is only reusable on the same path.</param>
+		/// <param name="keepDecoding">Asked after every decoded frame (with its position's index)
+		/// whether the others are still needed; once it says no, their entries stay null. A position
+		/// that needs the fallback comes after the ones the native batch could decode.</param>
+		internal static byte[]?[] GetGrayFrames(string filePath, IReadOnlyList<double> positionsSeconds, bool extendedLogging, out GrayFrameSource source, Func<int, byte[], bool>? keepDecoding = null) =>
+			GetGrayFrames(filePath, positionsSeconds, extendedLogging, out source, hardwareCodecName: null, keepDecoding: keepDecoding);
 
-		internal static unsafe byte[]?[] GetGrayFrames(string filePath, IReadOnlyList<double> positionsSeconds, bool extendedLogging, out GrayFrameSource source, string? hardwareCodecName) {
+		internal static unsafe byte[]?[] GetGrayFrames(string filePath, IReadOnlyList<double> positionsSeconds, bool extendedLogging, out GrayFrameSource source, string? hardwareCodecName, Func<int, byte[], bool>? keepDecoding = null) {
 			const int N = 32;
 			var frames = new byte[]?[positionsSeconds.Count];
 			bool native = ShouldUseNativeBinding;
 			bool fellBack = false;
+			bool stopped = false;
 			if (native) {
 				AVHWDeviceType hardwareDeviceType = AVHWDeviceType.AV_HWDEVICE_TYPE_NONE;
 				try {
@@ -800,7 +806,7 @@ namespace VDF.Core.FFTools {
 					Size converterSourceSize = default;
 					AVPixelFormat converterSrcFmt = AVPixelFormat.AV_PIX_FMT_NONE;
 					try {
-						for (int i = 0; i < positionsSeconds.Count; i++) {
+						for (int i = 0; i < positionsSeconds.Count && !stopped; i++) {
 							if (!vsd.TryDecodeFrame(out var srcFrame, TimeSpan.FromSeconds(positionsSeconds[i])))
 								continue;
 
@@ -822,8 +828,9 @@ namespace VDF.Core.FFTools {
 								converterSrcFmt = srcPixFmt;
 							}
 
-							frames[i] = vsd.GetOrientation(srcFrame).Apply(
-								ExtractGray32FromFrame(converter.Convert(srcFrame)), N, N, 1);
+							byte[] frame = vsd.GetOrientation(srcFrame).Apply(ExtractGray32FromFrame(converter.Convert(srcFrame)), N, N, 1);
+							frames[i] = frame;
+							stopped = keepDecoding?.Invoke(i, frame) == false;
 						}
 					}
 					finally {
@@ -849,16 +856,18 @@ namespace VDF.Core.FFTools {
 				}
 			}
 
-			for (int i = 0; i < positionsSeconds.Count; i++) {
+			for (int i = 0; i < positionsSeconds.Count && !stopped; i++) {
 				if (frames[i] != null) continue;
 				fellBack = true;
-				frames[i] = GetThumbnail(new FfmpegSettings {
+				byte[]? frame = GetThumbnail(new FfmpegSettings {
 					File = filePath,
 					Position = TimeSpan.FromSeconds(positionsSeconds[i]),
 					GrayScale = 1,
 					HardwareCodecName = hardwareCodecName,
 					SoftwareDecodeOnly = true
 				}, extendedLogging);
+				frames[i] = frame;
+				stopped = frame != null && keepDecoding?.Invoke(i, frame) == false;
 			}
 			source = !native ? GrayFrameSource.Process : fellBack ? GrayFrameSource.Mixed : GrayFrameSource.Native;
 			return frames;
@@ -1546,6 +1555,136 @@ namespace VDF.Core.FFTools {
 			}
 			if (current.Length > 0) tokens.Add(current.ToString());
 			return tokens;
+		}
+
+		/// <summary>
+		/// Dense AI sampling for the visual partial-duplicate pass: decodes ONLY keyframes
+		/// (<c>-skip_frame nokey</c>) and emits one 224x224 RGB24 frame per
+		/// <paramref name="intervalSeconds"/> across the whole file in a single FFmpeg pass.
+		/// Deliberately always the CLI, even when the native binding is enabled: a
+		/// sequential keyframe sweep maps naturally onto one process run, and this pass is
+		/// throughput-bound, not seek-bound — the same trade-off ChromaprintEngine makes
+		/// for audio (which also means partial detection already requires the ffmpeg
+		/// executable). Frames STREAM to <paramref name="onFrame"/> as they arrive - the
+		/// old whole-file buffering held up to 60 MB per file (twice) and was the largest
+		/// memory hotspot in the app (#878). Each callback receives an exact-size
+		/// <see cref="AI.FramePool"/> buffer whose ownership transfers to the callback;
+		/// frame k represents ≈ k·interval seconds. Returns the number of frames
+		/// delivered, or -1 on failure (already logged) - the caller must then discard
+		/// whatever the callbacks produced, matching the old all-or-nothing contract.
+		/// </summary>
+		internal static int StreamDenseAiFrames(string filePath, double intervalSeconds, int maxFrames, bool extendedLogging, Action<byte[]> onFrame, CancellationToken cancelToken = default, double? startSeconds = null) {
+			const int frameBytes = AI.OnnxEmbedder.InputSide * AI.OnnxEmbedder.InputSide * 3;
+			var psi = new ProcessStartInfo {
+				FileName = FFmpegPath,
+				CreateNoWindow = true,
+				RedirectStandardInput = false,
+				RedirectStandardOutput = true,
+				RedirectStandardError = true,
+				WorkingDirectory = Path.GetDirectoryName(FFmpegPath)!,
+				WindowStyle = ProcessWindowStyle.Hidden
+			};
+			psi.ArgumentList.Add("-hide_banner");
+			psi.ArgumentList.Add("-loglevel"); psi.ArgumentList.Add("error");
+			psi.ArgumentList.Add("-nostdin");
+			if (startSeconds is { } start) {
+				psi.ArgumentList.Add("-ss"); psi.ArgumentList.Add(FormattableString.Invariant($"{start:0.###}"));
+			}
+			else {
+				psi.ArgumentList.Add("-skip_frame"); psi.ArgumentList.Add("nokey");
+			}
+			psi.ArgumentList.Add("-an"); psi.ArgumentList.Add("-sn"); psi.ArgumentList.Add("-dn");
+			psi.ArgumentList.Add("-i"); psi.ArgumentList.Add(FFToolsUtils.LongPathFix(filePath));
+			psi.ArgumentList.Add("-vf");
+			// round=up: with the keyframe-only stream, fps' default nearest-rounding emits
+			// ZERO frames for videos whose only keyframe sits at t=0 (short clips) — the
+			// single frame lands between output ticks and is dropped at EOF.
+			// After a seek the first frame rarely sits exactly at 0, and rounding it up to the next
+			// tick would drop tick 0 and move every frame by one interval: start_time keeps it.
+			string timeline = startSeconds != null ? ":start_time=0" : string.Empty;
+			psi.ArgumentList.Add(FormattableString.Invariant(
+				$"fps=1/{intervalSeconds:0.###}:round=up{timeline},scale={AI.OnnxEmbedder.InputSide}:{AI.OnnxEmbedder.InputSide}:flags=bicubic,format=rgb24"));
+			psi.ArgumentList.Add("-frames:v"); psi.ArgumentList.Add(maxFrames.ToString(CultureInfo.InvariantCulture));
+			psi.ArgumentList.Add("-f"); psi.ArgumentList.Add("rawvideo");
+			psi.ArgumentList.Add("-pix_fmt"); psi.ArgumentList.Add("rgb24");
+			psi.ArgumentList.Add("pipe:1");
+			FFToolsUtils.DieWithVdf(psi);
+
+			using var process = new Process { StartInfo = psi };
+			string errOut = string.Empty;
+			Task<int>? pendingRead = null;
+			int frameCount = 0;
+			try {
+				process.Start();
+				FFToolsUtils.LowerChildPriority(process);
+				process.ErrorDataReceived += (_, e) => {
+					// FFmpeg waits while its errors are taken in: a damaged video can report so many
+					// that keeping all of the text stalls it and fills the memory with copies.
+					if (e.Data?.Length > 0 && errOut.Length < ChromaprintEngine.MaxErrOutputChars)
+						errOut += Environment.NewLine + e.Data;
+				};
+				process.BeginErrorReadLine();
+				Stream stdout = process.StandardOutput.BaseStream;
+				// Per-read inactivity budget. Reads are async so this bounded wait stays
+				// authoritative: a synchronous read only returns once ffmpeg writes, which
+				// never happens when the process stalls mid-decode (dead network share,
+				// wedged demuxer) — timeout and Stop were unreachable in exactly those
+				// cases (#865). A keyframe sweep of a multi-hour file takes minutes in
+				// TOTAL, but a healthy ffmpeg keeps bytes flowing; only a wedged one is
+				// silent this long. The clock deliberately does not run while the caller
+				// is busy inside onFrame (embedding) and nobody is reading.
+				int readTimeoutMs = (int)TimeSpan.FromMinutes(15).TotalMilliseconds;
+				while (frameCount < maxFrames) {
+					byte[] frame = AI.FramePool.Shared.Rent();
+					int filled = 0;
+					try {
+						while (filled < frameBytes) {
+							pendingRead = stdout.ReadAsync(frame, filled, frameBytes - filled, cancelToken);
+							if (!pendingRead.Wait(readTimeoutMs, cancelToken))
+								throw new TimeoutException($"FFmpeg timed out on file: {filePath}");
+							int bytesRead = pendingRead.Result;
+							pendingRead = null;
+							if (bytesRead == 0)
+								break; // EOF — a partial trailing frame is discarded
+							filled += bytesRead;
+						}
+					}
+					catch {
+						AI.FramePool.Shared.Return(frame);
+						throw;
+					}
+					if (filled < frameBytes) {
+						AI.FramePool.Shared.Return(frame);
+						break;
+					}
+					frameCount++;
+					onFrame(frame); // ownership transfers to the callback
+				}
+				// Also the exit after maxFrames, where ffmpeg may still be decoding: killed if it
+				// does not finish on its own, not left running.
+				if (process.SafeHandle.WaitForExitOrKillOnTimeout(TimeSpan.FromSeconds(30)).Canceled)
+					throw new TimeoutException($"FFmpeg did not exit after closing its output: {filePath}");
+				process.WaitForExit(); // flush async stderr handlers
+
+				if (process.ExitCode != 0)
+					throw new FFInvalidExitCodeException($"FFmpeg exited with: {process.ExitCode}");
+				if (frameCount == 0)
+					throw new Exception("FFmpeg produced no frames");
+				if (extendedLogging && errOut.Length > 0)
+					Logger.Instance.Warn($"WARNING: Problems while dense-sampling AI frames from: {filePath}{errOut}");
+				return frameCount;
+			}
+			catch (OperationCanceledException) {
+				FFToolsUtils.KillAndDrain(process, pendingRead);
+				throw;
+			}
+			catch (Exception e) {
+				FFToolsUtils.KillAndDrain(process, pendingRead);
+				string? hint = FfmpegErrorClassifier.Classify(errOut);
+				Logger.Instance.Warn($"ERROR: Failed dense-sampling AI frames from: {filePath}{errOut}{Environment.NewLine}{e.Message}" +
+					(hint != null ? $"{Environment.NewLine}Hint: {hint}" : string.Empty));
+				return -1;
+			}
 		}
 
 		/// <summary>

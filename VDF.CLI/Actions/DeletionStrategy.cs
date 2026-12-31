@@ -15,6 +15,8 @@
 //
 
 using System.CommandLine.Parsing;
+using VDF.Core;
+using VDF.Core.Utils;
 using VDF.Core.ViewModels;
 
 namespace VDF.CLI.Actions {
@@ -90,7 +92,9 @@ namespace VDF.CLI.Actions {
 						continue;
 				}
 
-				DuplicateItem keeper = PickKeeper(items, strategy);
+				// With --include-non-existing a group can list files that are already gone. Keeping
+				// one of those would delete the last real copy.
+				DuplicateItem keeper = QualityRanker.PickExisting(items, c => PickKeeper(c, strategy), d => ScanEngine.PathIsTombstone(d.Path));
 				if (keeper.HardLinkSetId != 0)
 					keptLinkSets.Add(keeper.HardLinkSetId);
 				toDelete.AddRange(items.Where(i => i != keeper));
