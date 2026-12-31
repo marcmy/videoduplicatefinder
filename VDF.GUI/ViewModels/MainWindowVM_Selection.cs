@@ -152,12 +152,7 @@ namespace VDF.GUI.ViewModels {
 			using var undoBatch = BeginSelectionUndoBatch();
 			var scope = ScopedDuplicates();
 			RunKeepingWholeLinkSets(scope, keep =>
-				ForEachGroupCluster(scope, (d, first) => d.EqualsFull(first), (first, cluster) => {
-					foreach (var dup in cluster)
-						dup.Checked = true;
-					first.Checked = false;
-					keep(first);
-				}));
+				CheckAllButOne(scope, (d, first) => d.EqualsFull(first), c => c[0], d => d.IsTombstone, keep));
 		});
 
 		public ReactiveCommand<Unit, Unit> CheckWhenIdenticalButSizeCommand => ReactiveCommand.Create(() => {
@@ -200,28 +195,14 @@ namespace VDF.GUI.ViewModels {
 			using var undoBatch = BeginSelectionUndoBatch();
 			var scope = ScopedDuplicates();
 			RunKeepingWholeLinkSets(scope, keep =>
-				ForEachGroupCluster(scope, (d, first) => d.EqualsButQuality(first), (first, cluster) => {
-					cluster.Add(first);
-					cluster = cluster.OrderByDescending(s => s.ShownDate).ToList();
-					cluster[0].Checked = false;
-					for (int i = 1; i < cluster.Count; i++)
-						cluster[i].Checked = true;
-					keep(cluster[0]);
-				}));
+				CheckAllButOne(scope, (d, first) => d.EqualsButQuality(first), c => c.OrderByDescending(s => s.ShownDate).First(), d => d.IsTombstone, keep));
 		});
 
 		public ReactiveCommand<Unit, Unit> CheckNewestCommand => ReactiveCommand.Create(() => {
 			using var undoBatch = BeginSelectionUndoBatch();
 			var scope = ScopedDuplicates();
 			RunKeepingWholeLinkSets(scope, keep =>
-				ForEachGroupCluster(scope, (d, first) => d.EqualsButQuality(first), (first, cluster) => {
-					cluster.Add(first);
-					cluster = cluster.OrderBy(s => s.ShownDate).ToList();
-					cluster[0].Checked = false;
-					for (int i = 1; i < cluster.Count; i++)
-						cluster[i].Checked = true;
-					keep(cluster[0]);
-				}));
+				CheckAllButOne(scope, (d, first) => d.EqualsButQuality(first), c => c.OrderBy(s => s.ShownDate).First(), d => d.IsTombstone, keep));
 		});
 
 		/// <summary>
@@ -229,10 +210,11 @@ namespace VDF.GUI.ViewModels {
 		/// "already deleted" entry while another file still exists.
 		/// </summary>
 		internal static void CheckAllButOne(IEnumerable<DuplicateItemVM> scoped, Func<DuplicateItemVM, DuplicateItemVM, bool> belongsToCluster,
-				Func<List<DuplicateItemVM>, DuplicateItemVM> pick, Func<DuplicateItemVM, bool> isTombstone) =>
+				Func<List<DuplicateItemVM>, DuplicateItemVM> pick, Func<DuplicateItemVM, bool> isTombstone, Action<DuplicateItemVM>? preserve = null) =>
 			ForEachGroupCluster(scoped, belongsToCluster, (first, cluster) => {
 				cluster.Insert(0, first);
 				var keep = QualityRanker.PickExisting(cluster, pick, isTombstone);
+				preserve?.Invoke(keep);
 				foreach (var dup in cluster)
 					dup.Checked = !ReferenceEquals(dup, keep);
 			});
@@ -251,20 +233,9 @@ namespace VDF.GUI.ViewModels {
 			var criteria = ActiveQualityCriteria.ToList();
 			var scope = ScopedDuplicates();
 			RunKeepingWholeLinkSets(scope, keep =>
-				ForEachGroupCluster(scope, (d, first) => d.EqualsButQuality(first), (first, cluster) => {
-					cluster.Insert(0, first);
-
-					var keeper = VDF.Core.Utils.QualityRanker.PickKeeper(
-						cluster,
-						criteria,
-						d => d.ItemInfo.IsImage);
-
-					keeper.Checked = false;
-					for (int i = 0; i < cluster.Count; i++)
-						if (cluster[i].ItemInfo.Path != keeper.ItemInfo.Path)
-							cluster[i].Checked = true;
-					keep(keeper);
-				}));
+				CheckAllButOne(scope, (d, first) => d.EqualsButQuality(first),
+					c => VDF.Core.Utils.QualityRanker.PickKeeper(c, criteria, d => d.ItemInfo.IsImage),
+					d => d.IsTombstone, keep));
 		});
 
 		public ReactiveCommand<Unit, Unit> CheckMissingFilesCommand => ReactiveCommand.Create(() => {

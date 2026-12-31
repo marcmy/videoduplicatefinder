@@ -116,6 +116,7 @@ public class GrayBytesParityTests {
 		Assert.NotNull(frames[1]);
 		Assert.Null(frames[2]);
 		Assert.Equal(FfmpegEngine.GrayFrameSource.Native, decodedBy);
+	}
 
 	static FileEntry CreateVideoEntry(string file) =>
 		new(file) {
