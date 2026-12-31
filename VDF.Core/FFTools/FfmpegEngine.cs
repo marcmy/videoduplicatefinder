@@ -269,6 +269,30 @@ namespace VDF.Core.FFTools {
 		internal static bool ShouldUseHwaccelArgument(bool softwareDecodeOnly) =>
 			HardwareAccelerationMode != FFHardwareAccelerationMode.none && !softwareDecodeOnly && !_hardwareDisabledForSession;
 
+		// 'auto' for the native binding: the first of the platform's usual decoders that opens on this
+		// machine, else software. A file it rejects is still decoded in software, like in any other mode.
+		static readonly Lazy<AVHWDeviceType> AutoHardwareDeviceType = new(() => {
+			AVHWDeviceType picked = PickAutoHardwareDevice(AutoHardwareCandidates, CanOpenHardwareDevice);
+			Logger.Instance.Info($"Hardware acceleration 'auto': using {(picked == AVHWDeviceType.AV_HWDEVICE_TYPE_NONE ? "software decoding" : ffmpeg.av_hwdevice_get_type_name(picked))}.");
+			return picked;
+		});
+
+		// Never Vulkan: it can crash the process (#799).
+		internal static AVHWDeviceType[] AutoHardwareCandidates =>
+			OperatingSystem.IsMacOS() ? [AVHWDeviceType.AV_HWDEVICE_TYPE_VIDEOTOOLBOX] :
+			OperatingSystem.IsWindows() ? [AVHWDeviceType.AV_HWDEVICE_TYPE_D3D11VA, AVHWDeviceType.AV_HWDEVICE_TYPE_DXVA2] :
+			[AVHWDeviceType.AV_HWDEVICE_TYPE_VAAPI];
+
+		internal static AVHWDeviceType PickAutoHardwareDevice(IEnumerable<AVHWDeviceType> candidates, Func<AVHWDeviceType, bool> canOpen) =>
+			candidates.FirstOrDefault(canOpen, AVHWDeviceType.AV_HWDEVICE_TYPE_NONE);
+
+		static unsafe bool CanOpenHardwareDevice(AVHWDeviceType type) {
+			AVBufferRef* device = null;
+			int ret = ffmpeg.av_hwdevice_ctx_create(&device, type, null, null, 0);
+			ffmpeg.av_buffer_unref(&device);
+			return ret >= 0;
+		}
+
 		internal static AVHWDeviceType GetConfiguredHardwareDeviceType() {
 			if (_hardwareDisabledForSession)
 				return AVHWDeviceType.AV_HWDEVICE_TYPE_NONE;
@@ -294,6 +318,7 @@ namespace VDF.Core.FFTools {
 				FFHardwareAccelerationMode.drm => AVHWDeviceType.AV_HWDEVICE_TYPE_DRM,
 				//FFHardwareAccelerationMode.opencl => AVHWDeviceType.AV_HWDEVICE_TYPE_OPENCL, OpenCL support is irrelevant for frame extraction
 				FFHardwareAccelerationMode.mediacodec => AVHWDeviceType.AV_HWDEVICE_TYPE_MEDIACODEC,
+				FFHardwareAccelerationMode.auto => AutoHardwareDeviceType.Value,
 				_ => AVHWDeviceType.AV_HWDEVICE_TYPE_NONE
 			};
 		}
