@@ -30,6 +30,8 @@ namespace VDF.Core.Utils {
 		Scoop,
 		/// <summary>The per-user OS default (AppData / XDG / Application Support).</summary>
 		Default,
+		/// <summary>A temporary fallback after a Mac app data migration could not complete.</summary>
+		MacAppFallback,
 	}
 
 	/// <summary>
@@ -43,6 +45,7 @@ namespace VDF.Core.Utils {
 			DataFolderSource.Override => $"{DataFolder.OverrideVariable}",
 			DataFolderSource.Portable => $"portable ({DataFolder.PortableMarker})",
 			DataFolderSource.Scoop => $"Scoop persist ({ScoopApp})",
+			DataFolderSource.MacAppFallback => "temporary Mac app fallback",
 			_ => "per-user default",
 		};
 	}
@@ -92,18 +95,34 @@ namespace VDF.Core.Utils {
 		public const string PortableMarker = "portable.txt";
 		/// <summary>Written into the state folder once data has been copied out of an install folder.</summary>
 		public const string MigrationMarker = "vdf-data-migration.txt";
+		// Shared with the Mac GUI migrator so either frontend honours a completed copy.
+		internal const string MacAppMigrationMarker = "app-data.json";
+		internal const string MacAppCopiedFolder = "copied";
+		internal static bool HasCommittedMacCopy(string stateFolder) =>
+			File.Exists(Path.Combine(stateFolder, MacAppCopiedFolder, MacAppMigrationMarker));
 		const string AppFolderName = "VDF";
 		const string BackupSuffix = ".before-migration";
 
 		/// <summary>Files that only belong in the settings folder.</summary>
 		static readonly string[] SettingsFiles = { "Settings.json" };
-		/// <summary>Files that belong in the state folder. SQLite databases carry their -wal/-shm sidecars.</summary>
-		static readonly string[] StateFiles = {
-			"ScannedFiles.db", "ScannedFiles.fpheal1", "UnionEmbeddings.db", "DenseEmbeddings.db",
-			"BlacklistedGroups.json", "backup.scanresults", "log.txt",
-		};
-		static readonly string[] StateDirectories = { "ai" };
+		// The database and all of its derived state form one library. Never import
+		// a losing library's orphan checkpoint or cache into the winning one.
+		internal static readonly string[] DatabaseFiles = { "ScannedFiles.db", "ScannedFiles_new.db" };
 		static readonly string[] SqliteSidecars = { "-wal", "-shm" };
+		internal static readonly string[] LibraryFiles = [
+			.. DatabaseFiles, "ScannedFiles.fpheal1", "PartialClipCache.bin", "PartialClipCache.interrupted.bin",
+			"PartialClipVisualCache.bin", "AudioFrames.bin", "AiPartialVerifyCache.bin",
+			"DenseEmbeddings.db", "UnionEmbeddings.db", "backup.scanresults", "backup.scanresults.progress",
+		];
+		internal static IEnumerable<string> LibraryFilesWithSidecars =>
+			LibraryFiles.SelectMany(name => name.EndsWith(".db", StringComparison.OrdinalIgnoreCase)
+				? SqliteSidecars.Select(suffix => name + suffix).Append(name)
+				: new[] { name });
+		internal static string? SidecarDatabase(string name) =>
+			SqliteSidecars.FirstOrDefault(suffix => name.EndsWith(".db" + suffix, StringComparison.OrdinalIgnoreCase)) is { } suffix
+				? name[..^suffix.Length] : null;
+		static readonly string[] StateFiles = { "BlacklistedGroups.json", "log.txt" };
+		static readonly string[] StateDirectories = { "ai" };
 
 		public static DataFolderResolution Resolve(DataFolderEnvironment env) {
 			string install = NormalizeFolder(env.InstallFolder);
@@ -158,7 +177,7 @@ namespace VDF.Core.Utils {
 			return env.DirectoryExists(Path.Combine(root, "shims")) || env.DirectoryExists(Path.Combine(root, "persist"));
 		}
 
-		static string DefaultStateFolder(DataFolderEnvironment env) {
+		internal static string DefaultStateFolder(DataFolderEnvironment env) {
 			string baseFolder;
 			if (env.IsWindows)
 				baseFolder = env.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
@@ -170,7 +189,7 @@ namespace VDF.Core.Utils {
 			return Path.Combine(baseFolder, AppFolderName);
 		}
 
-		static string DefaultSettingsFolder(DataFolderEnvironment env) {
+		internal static string DefaultSettingsFolder(DataFolderEnvironment env) {
 			string baseFolder;
 			if (env.IsWindows)
 				baseFolder = env.GetFolderPath(Environment.SpecialFolder.ApplicationData);
@@ -195,15 +214,22 @@ namespace VDF.Core.Utils {
 		/// target is first renamed to <c>&lt;name&gt;.before-migration</c>. Once anything was
 		/// copied, <see cref="MigrationMarker"/> is written and the migration never runs again.
 		/// </summary>
-		public static DataFolderMigrationResult MigrateFromInstallFolder(string installFolder, DataFolderResolution resolution, bool isWindows) {
+		public static DataFolderMigrationResult MigrateFromInstallFolder(string installFolder, DataFolderResolution resolution, bool isWindows) =>
+			MigrateFromInstallFolder(installFolder, resolution, isWindows, (from, to) => File.Copy(from, to));
+
+		// The non-static copy seam lets tests simulate a disk-full/read failure without
+		// changing the user's environment or touching an actual library.
+		internal static DataFolderMigrationResult MigrateFromInstallFolder(string installFolder, DataFolderResolution resolution, bool isWindows,
+			Action<string, string> copyLibraryFile) {
 			string source = NormalizeFolder(installFolder);
 			var cmp = isWindows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-			if (resolution.Source == DataFolderSource.Portable)
+			if (resolution.Source is DataFolderSource.Portable or DataFolderSource.MacAppFallback)
 				return DataFolderMigrationResult.None;
 			if (string.Equals(source, NormalizeFolder(resolution.StateFolder), cmp) &&
 				string.Equals(source, NormalizeFolder(resolution.SettingsFolder), cmp))
 				return DataFolderMigrationResult.None;
-			if (!Directory.Exists(source) || File.Exists(Path.Combine(resolution.StateFolder, MigrationMarker)))
+			if (!Directory.Exists(source) || File.Exists(Path.Combine(resolution.StateFolder, MigrationMarker)) ||
+				File.Exists(Path.Combine(resolution.StateFolder, MacAppMigrationMarker)) || HasCommittedMacCopy(resolution.StateFolder))
 				return DataFolderMigrationResult.None;
 			if (!HasAnyData(source)) {
 				// Under Scoop the marker also tells the bucket manifest that VDF now owns
@@ -220,11 +246,11 @@ namespace VDF.Core.Utils {
 			try {
 				Directory.CreateDirectory(resolution.StateFolder);
 				Directory.CreateDirectory(resolution.SettingsFolder);
+				any |= MigrateLibrary(source, resolution.StateFolder, messages, copyLibraryFile);
 				foreach (var name in SettingsFiles)
 					any |= MigrateFile(source, resolution.SettingsFolder, name, Array.Empty<string>(), messages);
 				foreach (var name in StateFiles)
-					any |= MigrateFile(source, resolution.StateFolder, name,
-						name.EndsWith(".db", StringComparison.OrdinalIgnoreCase) ? SqliteSidecars : Array.Empty<string>(), messages);
+					any |= MigrateFile(source, resolution.StateFolder, name, Array.Empty<string>(), messages);
 				foreach (var name in StateDirectories)
 					any |= MigrateDirectory(Path.Combine(source, name), Path.Combine(resolution.StateFolder, name), messages);
 			}
@@ -260,8 +286,89 @@ namespace VDF.Core.Utils {
 		}
 
 		static bool HasAnyData(string source) =>
-			SettingsFiles.Concat(StateFiles).Any(n => File.Exists(Path.Combine(source, n))) ||
+			SettingsFiles.Concat(StateFiles).Concat(LibraryFilesWithSidecars).Any(n => File.Exists(Path.Combine(source, n))) ||
 			StateDirectories.Any(d => Directory.Exists(Path.Combine(source, d)));
+
+		static DateTime? LibraryTime(string folder) => DatabaseFiles
+			.Select(name => new FileInfo(Path.Combine(folder, name)))
+			.Where(file => file.Exists && file.Length > 0)
+			.Max(file => (DateTime?)file.LastWriteTimeUtc);
+
+		static bool MigrateLibrary(string source, string target, List<string> messages, Action<string, string> copyLibraryFile) {
+			var sourceTime = LibraryTime(source);
+			var targetTime = LibraryTime(target);
+			string[] names = LibraryFilesWithSidecars.ToArray();
+			if (targetTime != null && (sourceTime == null || sourceTime <= targetTime.Value.AddSeconds(2))) {
+				// Do not copy missing caches/checkpoints from the losing library.
+				if (sourceTime != null)
+					messages.Add($"Kept the existing scan library at {target}; the install copy is not newer.");
+				return false;
+			}
+			bool replacing = sourceTime != null;
+			string[] incoming = names.Where(name => File.Exists(Path.Combine(source, name)) &&
+				(SidecarDatabase(name) is not { } db || File.Exists(Path.Combine(source, db))) &&
+				(replacing || !File.Exists(Path.Combine(target, SidecarDatabase(name) ?? name)))).ToArray();
+			if (replacing && !incoming.Any(name => DatabaseFiles.Contains(name) && new FileInfo(Path.Combine(source, name)).Length > 0))
+				throw new IOException("The selected source library disappeared during migration.");
+			if (incoming.Length == 0)
+				return false;
+			// Stage every file before setting the current library aside. A disk-full,
+			// changing-file or read failure cannot leave the destination half copied.
+			string staging = Path.Combine(target, $".vdf-library-migrating-{Guid.NewGuid():N}");
+			var backups = new List<(string Target, string Backup)>();
+			var installed = new List<string>();
+			string[] affected = names.Where(name => replacing || incoming.Contains(SidecarDatabase(name) ?? name)).ToArray();
+			static (long Size, DateTime Modified)? Stamp(string path) {
+				var file = new FileInfo(path);
+				return file.Exists ? (file.Length, file.LastWriteTimeUtc) : null;
+			}
+			var targetStamps = affected.ToDictionary(name => name, name => Stamp(Path.Combine(target, name)));
+			var sourceStamps = incoming.ToDictionary(name => name, name => Stamp(Path.Combine(source, name)) ??
+				throw new IOException($"A library file vanished during migration: {name}"));
+			Directory.CreateDirectory(staging);
+			try {
+				foreach (string name in incoming) {
+					string staged = Path.Combine(staging, name);
+					copyLibraryFile(Path.Combine(source, name), staged);
+					File.SetLastWriteTimeUtc(staged, sourceStamps[name].Modified);
+					if (Stamp(staged) is not { } written || written.Size != sourceStamps[name].Size)
+						throw new IOException($"Could not copy the complete library file: {name}");
+				}
+				if (LibraryTime(source) != sourceTime || LibraryTime(target) != targetTime ||
+					sourceStamps.Any(item => Stamp(Path.Combine(source, item.Key)) != item.Value) ||
+					targetStamps.Any(item => Stamp(Path.Combine(target, item.Key)) != item.Value))
+					throw new IOException("A scan library changed during migration; retry with other VDF instances closed.");
+
+				foreach (string name in affected.OrderBy(name => name.EndsWith(".db", StringComparison.OrdinalIgnoreCase) ? 0 : 1)) {
+					string current = Path.Combine(target, name);
+					if (BackUp(current, messages) is { } backup)
+						backups.Add((current, backup));
+				}
+				// Sidecars and dependent caches precede the main database.
+				foreach (string name in incoming.OrderBy(name => DatabaseFiles.Contains(name) ? 1 : 0)) {
+					string destination = Path.Combine(target, name);
+					File.Move(Path.Combine(staging, name), destination, overwrite: false);
+					installed.Add(destination);
+					messages.Add($"Copied {Path.Combine(source, name)} -> {destination} ({sourceStamps[name].Size:N0} bytes).");
+				}
+			}
+			catch {
+				// Roll back ordinary commit errors, preserving both copies even if an
+				// unexpected writer prevents restoration of a destination.
+				foreach (string destination in installed.AsEnumerable().Reverse())
+					try { BackUp(destination, messages); }
+					catch (Exception ex) { messages.Add($"Could not set an incomplete migrated file aside: {ex.Message}"); }
+				foreach (var (current, backup) in backups.AsEnumerable().Reverse())
+					try { File.Move(backup, current, overwrite: false); }
+					catch (Exception ex) { messages.Add($"Could not restore {current} from {backup}: {ex.Message}"); }
+				throw;
+			}
+			finally {
+				try { Directory.Delete(staging, recursive: true); } catch (Exception) { }
+			}
+
+			return true;
+		}
 
 		static bool MigrateFile(string sourceFolder, string targetFolder, string name, string[] sidecars, List<string> messages) {
 			string src = Path.Combine(sourceFolder, name);
@@ -315,17 +422,22 @@ namespace VDF.Core.Utils {
 			messages.Add($"Copied {src} -> {dst} ({new FileInfo(dst).Length:N0} bytes).");
 		}
 
-		static void BackUp(string existing, List<string> messages) {
-			if (!File.Exists(existing)) return;
+		static string? BackUp(string existing, List<string> messages) {
+			if (!File.Exists(existing)) return null;
 			string backup = UniqueBackupPath(existing);
 			File.Move(existing, backup);
 			messages.Add($"Renamed {existing} to {Path.GetFileName(backup)} before copying the newer install-folder copy.");
+			return backup;
 		}
 
 		static string UniqueBackupPath(string path) {
 			string candidate = path + BackupSuffix;
 			if (!File.Exists(candidate)) return candidate;
-			return $"{path}{BackupSuffix}-{DateTime.Now:yyyyMMdd-HHmmss}";
+			string timestamped = $"{path}{BackupSuffix}-{DateTime.Now:yyyyMMdd-HHmmss}";
+			candidate = timestamped;
+			for (int i = 2; File.Exists(candidate); i++)
+				candidate = $"{timestamped}-{i}";
+			return candidate;
 		}
 	}
 }

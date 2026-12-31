@@ -35,6 +35,9 @@ namespace VDF.GUI {
 
 		public override void OnFrameworkInitializationCompleted() {
 			if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop) {
+				// No startup logger/settings path may settle before the Mac migration
+				// chooses its destination (including a temporary fallback).
+				MacAppDataCopy.Run(desktop);
 				// Crash logging must be wired BEFORE the window is constructed: an exception
 				// escaping the MainWindow/MainWindowVM constructors used to terminate the
 				// process without leaving any trace in log.txt (#830).
