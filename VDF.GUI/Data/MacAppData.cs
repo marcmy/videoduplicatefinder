@@ -73,6 +73,8 @@ namespace VDF.GUI.Data {
 			string? source = null;
 			bool committed = false;
 			try {
+				if (DataFolder.HasPendingLibraryMigration(state))
+					return new(Result.FailedAfterCommit, Error: DataFolder.PendingLibraryMigrationError(state));
 				if (MigrationAlreadyComplete())
 					return new(Result.NothingToDo);
 				committed = Directory.Exists(InState(CopiedName));
@@ -80,6 +82,8 @@ namespace VDF.GUI.Data {
 				if (!committed && (source = FindSource()) == null)
 					return new(Result.NothingToDo);
 				using FileStream _ = WaitForLock();
+				if (DataFolder.HasPendingLibraryMigration(state))
+					return new(Result.FailedAfterCommit, Error: DataFolder.PendingLibraryMigrationError(state));
 				if (MigrationAlreadyComplete()) // another instance was faster
 					return new(Result.NothingToDo);
 				committed = IsCommitted();
@@ -340,8 +344,17 @@ namespace VDF.GUI.Data {
 			// Never overwrite an unrelated state file if the staged set is corrupt.
 			IEnumerable<string> stagedNames = Directory.GetFiles(copied).Where(f => f != manifestPath).Select(f => Path.GetFileName(f)!);
 			string stagedPrevious = Path.Combine(copied, PreviousName);
-			if (Directory.Exists(stagedPrevious))
+			string stagedAi = Path.Combine(copied, AiName);
+			if (Directory.GetDirectories(copied).Any(dir => Path.GetFileName(dir) != PreviousName && Path.GetFileName(dir) != AiName))
+				throw new InvalidDataException("The staged Mac library contains an unexpected directory.");
+			if (Directory.Exists(stagedPrevious)) {
+				if (Directory.GetDirectories(stagedPrevious).Length != 0 ||
+					manifest.Previous == null && Directory.GetFileSystemEntries(stagedPrevious).Length != 0)
+					throw new InvalidDataException("The staged losing library has no valid destination; its files have been kept.");
 				stagedNames = stagedNames.Concat(Directory.GetFiles(stagedPrevious).Select(f => Path.GetFileName(f)!));
+			}
+			if (Directory.Exists(stagedAi) && Directory.Exists(InState(AiName)))
+				throw new InvalidDataException("Both staged and destination AI data exist; the staged copy has been kept.");
 			if (stagedNames.Any(name => !LibraryNames.Contains(name) && name != SettingsName && name != MarksName))
 				throw new InvalidDataException("The staged Mac library contains an unexpected file.");
 			if (manifest.Previous is { } previous) {

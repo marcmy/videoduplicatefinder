@@ -422,12 +422,78 @@ public sealed class DataFolderTests : IDisposable {
 		Assert.Equal("old frames", File.ReadAllText(Path.Combine(r.StateFolder, "AudioFrames.bin")));
 		Assert.Equal("old settings", File.ReadAllText(Path.Combine(r.SettingsFolder, "Settings.json")));
 		Assert.False(File.Exists(Path.Combine(r.StateFolder, DataFolder.MigrationMarker)));
+		Assert.False(DataFolder.HasPendingLibraryMigration(r.StateFolder));
 		Assert.Empty(Directory.GetDirectories(r.StateFolder, ".vdf-library-migrating-*"));
 		Assert.True(DataFolder.MigrateFromInstallFolder(install, r, isWindows: true).Migrated);
 		Assert.Equal("new db", File.ReadAllText(Path.Combine(r.StateFolder, "ScannedFiles.db")));
 		Assert.Equal("new wal", File.ReadAllText(Path.Combine(r.StateFolder, "ScannedFiles.db-wal")));
 		Assert.Equal("new frames", File.ReadAllText(Path.Combine(r.StateFolder, "AudioFrames.bin")));
 		Assert.Equal("old db", File.ReadAllText(Path.Combine(r.StateFolder, "ScannedFiles.db.before-migration")));
+		Assert.False(DataFolder.HasPendingLibraryMigration(r.StateFolder));
+	}
+
+	[Theory]
+	[InlineData(false)]
+	[InlineData(true)]
+	public void Migration_CommitFailureRollsBackOrRetainsRecoveryMarkerAndStaging(bool rollbackFails) {
+		string install = Dir("install");
+		var old = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+		var r = Split();
+		Write(Path.Combine(install, "ScannedFiles.db"), "new db", old.AddDays(1));
+		Write(Path.Combine(install, "ScannedFiles.db-wal"), "new wal", old.AddDays(1));
+		Write(Path.Combine(install, "AudioFrames.bin"), "new frames", old.AddDays(1));
+		Write(Path.Combine(r.StateFolder, "ScannedFiles.db"), "old db", old);
+		Write(Path.Combine(r.StateFolder, "ScannedFiles.db-wal"), "old wal", old);
+		Write(Path.Combine(r.StateFolder, "AudioFrames.bin"), "old frames", old);
+		var result = DataFolder.MigrateFromInstallFolder(install, r, isWindows: true,
+			(from, to) => File.Copy(from, to), (from, to) => {
+				Assert.True(DataFolder.HasPendingLibraryMigration(r.StateFolder));
+				if (Path.GetDirectoryName(from)!.Contains(".vdf-library-migrating-") && Path.GetFileName(to) == "AudioFrames.bin")
+					throw new IOException("simulated commit failure");
+				if (rollbackFails && from.EndsWith("ScannedFiles.db.before-migration", StringComparison.Ordinal))
+					throw new IOException("simulated rollback failure");
+				File.Move(from, to, overwrite: false);
+			});
+		Assert.False(result.Migrated);
+		Assert.Contains(result.Messages, m => m.Contains("simulated commit failure"));
+		Assert.False(File.Exists(Path.Combine(r.StateFolder, DataFolder.MigrationMarker)));
+		Assert.Equal(rollbackFails, DataFolder.HasPendingLibraryMigration(r.StateFolder));
+		Assert.Equal("old wal", File.ReadAllText(Path.Combine(r.StateFolder, "ScannedFiles.db-wal")));
+		Assert.Equal("old frames", File.ReadAllText(Path.Combine(r.StateFolder, "AudioFrames.bin")));
+		Assert.Equal("old db", File.ReadAllText(Path.Combine(r.StateFolder,
+			rollbackFails ? "ScannedFiles.db.before-migration" : "ScannedFiles.db")));
+		var staging = Directory.GetDirectories(r.StateFolder, ".vdf-library-migrating-*");
+		if (rollbackFails) {
+			Assert.Contains(result.Messages, m => m.Contains("simulated rollback failure"));
+			Assert.Equal("new db", File.ReadAllText(Path.Combine(Assert.Single(staging), "ScannedFiles.db")));
+			Assert.False(DataFolder.MigrateFromInstallFolder(install, r, isWindows: true).Migrated);
+			Assert.True(DataFolder.HasPendingLibraryMigration(r.StateFolder));
+		}
+		else {
+			Assert.Empty(staging);
+			Assert.True(DataFolder.MigrateFromInstallFolder(install, r, isWindows: true).Migrated);
+			Assert.False(DataFolder.HasPendingLibraryMigration(r.StateFolder));
+		}
+	}
+
+	[Fact]
+	public void Migration_InterruptedCommitMarkerBlocksEqualAgePartialLibraryReplay() {
+		string install = Dir("install");
+		var r = Split();
+		var time = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+		Write(Path.Combine(install, "ScannedFiles.db"), "source db", time);
+		Write(Path.Combine(install, "ScannedFiles_new.db"), "source checkpoint", time);
+		Write(Path.Combine(r.StateFolder, "ScannedFiles.db"), "partly installed db", time);
+		Write(Path.Combine(r.StateFolder, "ScannedFiles.db.before-migration"), "old db", time.AddDays(-1));
+		Write(Path.Combine(r.StateFolder, DataFolder.PendingLibraryMigrationMarker), "interrupted", time);
+		var result = DataFolder.MigrateFromInstallFolder(install, r, isWindows: true);
+		Assert.False(result.Migrated);
+		Assert.Contains(result.Messages, m => m.Contains("needs recovery"));
+		Assert.True(DataFolder.HasPendingLibraryMigration(r.StateFolder));
+		Assert.False(File.Exists(Path.Combine(r.StateFolder, DataFolder.MigrationMarker)));
+		Assert.False(File.Exists(Path.Combine(r.StateFolder, "ScannedFiles_new.db")));
+		Assert.Equal("old db", File.ReadAllText(Path.Combine(r.StateFolder, "ScannedFiles.db.before-migration")));
+		Assert.Equal("source checkpoint", File.ReadAllText(Path.Combine(install, "ScannedFiles_new.db")));
 	}
 
 	[Fact]

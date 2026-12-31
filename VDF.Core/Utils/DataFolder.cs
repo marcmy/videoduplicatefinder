@@ -98,6 +98,12 @@ namespace VDF.Core.Utils {
 		// Shared with the Mac GUI migrator so either frontend honours a completed copy.
 		internal const string MacAppMigrationMarker = "app-data.json";
 		internal const string MacAppCopiedFolder = "copied";
+		internal const string PendingLibraryMigrationMarker = ".vdf-library-migration-pending";
+		internal static bool HasPendingLibraryMigration(string stateFolder) =>
+			File.Exists(Path.Combine(stateFolder, PendingLibraryMigrationMarker));
+		internal static string PendingLibraryMigrationError(string stateFolder) =>
+			$"An interrupted scan-library migration needs recovery before VDF can open the data folder: {stateFolder}. " +
+			$"The original files and backups have been kept. See {PendingLibraryMigrationMarker} for details.";
 		internal static bool HasCommittedMacCopy(string stateFolder) =>
 			File.Exists(Path.Combine(stateFolder, MacAppCopiedFolder, MacAppMigrationMarker));
 		const string AppFolderName = "VDF";
@@ -220,8 +226,10 @@ namespace VDF.Core.Utils {
 		// The non-static copy seam lets tests simulate a disk-full/read failure without
 		// changing the user's environment or touching an actual library.
 		internal static DataFolderMigrationResult MigrateFromInstallFolder(string installFolder, DataFolderResolution resolution, bool isWindows,
-			Action<string, string> copyLibraryFile) {
+			Action<string, string> copyLibraryFile, Action<string, string>? moveLibraryFile = null) {
 			string source = NormalizeFolder(installFolder);
+			if (HasPendingLibraryMigration(resolution.StateFolder))
+				return new DataFolderMigrationResult(source, new[] { PendingLibraryMigrationError(resolution.StateFolder) }, false);
 			var cmp = isWindows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
 			if (resolution.Source is DataFolderSource.Portable or DataFolderSource.MacAppFallback)
 				return DataFolderMigrationResult.None;
@@ -246,7 +254,7 @@ namespace VDF.Core.Utils {
 			try {
 				Directory.CreateDirectory(resolution.StateFolder);
 				Directory.CreateDirectory(resolution.SettingsFolder);
-				any |= MigrateLibrary(source, resolution.StateFolder, messages, copyLibraryFile);
+				any |= MigrateLibrary(source, resolution.StateFolder, messages, copyLibraryFile, moveLibraryFile ?? ((from, to) => File.Move(from, to, overwrite: false)));
 				foreach (var name in SettingsFiles)
 					any |= MigrateFile(source, resolution.SettingsFolder, name, Array.Empty<string>(), messages);
 				foreach (var name in StateFiles)
@@ -294,7 +302,8 @@ namespace VDF.Core.Utils {
 			.Where(file => file.Exists && file.Length > 0)
 			.Max(file => (DateTime?)file.LastWriteTimeUtc);
 
-		static bool MigrateLibrary(string source, string target, List<string> messages, Action<string, string> copyLibraryFile) {
+		static bool MigrateLibrary(string source, string target, List<string> messages, Action<string, string> copyLibraryFile,
+			Action<string, string> moveLibraryFile) {
 			var sourceTime = LibraryTime(source);
 			var targetTime = LibraryTime(target);
 			string[] names = LibraryFilesWithSidecars.ToArray();
@@ -317,6 +326,8 @@ namespace VDF.Core.Utils {
 			string staging = Path.Combine(target, $".vdf-library-migrating-{Guid.NewGuid():N}");
 			var backups = new List<(string Target, string Backup)>();
 			var installed = new List<string>();
+			string pending = Path.Combine(target, PendingLibraryMigrationMarker);
+			bool ownsPending = false, commitFinished = false, keepStaging = false;
 			string[] affected = names.Where(name => replacing || incoming.Contains(SidecarDatabase(name) ?? name)).ToArray();
 			static (long Size, DateTime Modified)? Stamp(string path) {
 				var file = new FileInfo(path);
@@ -339,6 +350,16 @@ namespace VDF.Core.Utils {
 					targetStamps.Any(item => Stamp(Path.Combine(target, item.Key)) != item.Value))
 					throw new IOException("A scan library changed during migration; retry with other VDF instances closed.");
 
+				// Once the first target file moves, a process interruption must not be
+				// mistaken for a complete equal-age library on the next startup. This
+				// durable marker also prevents competing generic commits.
+				using (var stream = new FileStream(pending, FileMode.CreateNew, FileAccess.Write, FileShare.None)) {
+					ownsPending = true;
+					byte[] note = Encoding.UTF8.GetBytes($"Source: {source}\nStaging: {staging}\nTarget: {target}\n" +
+						"Original source files and .before-migration backups are retained. Recover the complete library before removing this marker.\n");
+					stream.Write(note);
+					stream.Flush(flushToDisk: true);
+				}
 				foreach (string name in affected.OrderBy(name => name.EndsWith(".db", StringComparison.OrdinalIgnoreCase) ? 0 : 1)) {
 					string current = Path.Combine(target, name);
 					if (BackUp(current, messages) is { } backup)
@@ -347,24 +368,31 @@ namespace VDF.Core.Utils {
 				// Sidecars and dependent caches precede the main database.
 				foreach (string name in incoming.OrderBy(name => DatabaseFiles.Contains(name) ? 1 : 0)) {
 					string destination = Path.Combine(target, name);
-					File.Move(Path.Combine(staging, name), destination, overwrite: false);
+					moveLibraryFile(Path.Combine(staging, name), destination);
 					installed.Add(destination);
 					messages.Add($"Copied {Path.Combine(source, name)} -> {destination} ({sourceStamps[name].Size:N0} bytes).");
 				}
+				commitFinished = true;
 			}
 			catch {
 				// Roll back ordinary commit errors, preserving both copies even if an
 				// unexpected writer prevents restoration of a destination.
 				foreach (string destination in installed.AsEnumerable().Reverse())
 					try { BackUp(destination, messages); }
-					catch (Exception ex) { messages.Add($"Could not set an incomplete migrated file aside: {ex.Message}"); }
+					catch (Exception ex) { keepStaging = true; messages.Add($"Could not set an incomplete migrated file aside: {ex.Message}"); }
 				foreach (var (current, backup) in backups.AsEnumerable().Reverse())
-					try { File.Move(backup, current, overwrite: false); }
-					catch (Exception ex) { messages.Add($"Could not restore {current} from {backup}: {ex.Message}"); }
+					try { moveLibraryFile(backup, current); }
+					catch (Exception ex) { keepStaging = true; messages.Add($"Could not restore {current} from {backup}: {ex.Message}"); }
+				if (ownsPending && !keepStaging)
+					try { File.Delete(pending); }
+					catch (Exception ex) { keepStaging = true; messages.Add($"Could not remove the pending recovery marker: {ex.Message}"); }
 				throw;
 			}
 			finally {
-				try { Directory.Delete(staging, recursive: true); } catch (Exception) { }
+				if (commitFinished)
+					File.Delete(pending); // failure leaves the marker and staging for recovery
+				if (!keepStaging)
+					try { Directory.Delete(staging, recursive: true); } catch (Exception) { }
 			}
 
 			return true;

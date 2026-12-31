@@ -130,6 +130,8 @@ namespace VDF.Core.Utils {
 			if (MacAppMigrationHandled && KeepDataInMacApp && CanKeepDataInMacApp(IsCurrentFolderWritable, IsRunningInContainer, MacApp != null, KeepDataInMacApp))
 				return new DataFolderResolution(CurrentFolder, CurrentFolder, DataFolderSource.MacAppFallback);
 			var resolution = _DataFolderLocation.Value;
+			if (DataFolder.HasPendingLibraryMigration(resolution.StateFolder))
+				throw new IOException(DataFolder.PendingLibraryMigrationError(resolution.StateFolder));
 			if (MacAppMigrationHandled && ShouldRunMacAppMigration(resolution, MacApp != null))
 				return resolution;
 			// A committed Mac copy is only safe after the GUI has finished putting its
@@ -144,6 +146,8 @@ namespace VDF.Core.Utils {
 			catch (Exception ex) {
 				DataFolderMigration = new DataFolderMigrationResult(CurrentFolder, new[] { $"Data folder migration failed: {ex.Message}" }, false);
 			}
+			if (DataFolder.HasPendingLibraryMigration(resolution.StateFolder))
+				throw new IOException(DataFolder.PendingLibraryMigrationError(resolution.StateFolder));
 			return resolution;
 		}
 

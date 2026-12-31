@@ -218,6 +218,34 @@ public class MacAppDataTests : IDisposable {
 		Assert.Equal("established db", Read(Previous + " 2", Db));
 	}
 
+	[Theory]
+	[InlineData("Previous library")]
+	[InlineData("unexpected")]
+	public void CommittedCopyWithNoDestinationForStagedDirectoryFailsWithoutDeletingIt(string directory) {
+		string copied = Path.Combine(state, MacAppData.CopiedName);
+		Write(copied, Db, "incoming db");
+		Write(Path.Combine(copied, directory), Db, "recoverable losing db");
+		var manifest = new MacAppData.Manifest(app, false, null, []);
+		Write(copied, MacAppData.MarkerName, System.Text.Json.JsonSerializer.Serialize(manifest, GuiJsonContext.Default.Manifest));
+		var outcome = Create().Run();
+		Assert.Equal(MacAppData.Result.FailedAfterCommit, outcome.Result);
+		Assert.Equal("recoverable losing db", Read(copied, directory, Db));
+		Assert.Equal("incoming db", Read(copied, Db));
+		Assert.Null(Read(state, Db));
+	}
+
+	[Fact]
+	public void PendingGenericLibraryCommitBlocksMacMigration() {
+		FillApp(New);
+		Write(state, Db, "partly installed");
+		Write(state, ".vdf-library-migration-pending", "interrupted");
+		var outcome = Create().Run();
+		Assert.Equal(MacAppData.Result.FailedAfterCommit, outcome.Result);
+		Assert.Contains("needs recovery", outcome.Error);
+		Assert.Equal("partly installed", Read(state, Db));
+		Assert.Null(Read(state, MacAppData.MarkerName));
+	}
+
 	[Fact]
 	public void UnreadableCommittedCopyWithoutOriginalFailsWithoutMovingTheOnlyCopy() {
 		string copied = Path.Combine(state, MacAppData.CopiedName);
