@@ -25,7 +25,17 @@ namespace VDF.Core.Tests.FFTools;
 /// on some drivers), so it is downgraded to software decoding here. Other modes map
 /// straight through.
 /// </summary>
-public class HardwareAccelDeviceTypeTests {
+[Collection(nameof(NativeSwitchOffTests))] // hardware configuration and session health are shared statics
+public class HardwareAccelDeviceTypeTests : IDisposable {
+	readonly FFHardwareAccelerationMode oldMode = FfmpegEngine.HardwareAccelerationMode;
+
+	public HardwareAccelDeviceTypeTests() => FfmpegEngine.ResetNativeBindingHealthForTests();
+
+	public void Dispose() {
+		FfmpegEngine.HardwareAccelerationMode = oldMode;
+		FfmpegEngine.ResetNativeBindingHealthForTests();
+	}
+
 	[Fact]
 	public void Vulkan_DowngradesToSoftwareForNativeBinding() {
 		FfmpegEngine.HardwareAccelerationMode = FFHardwareAccelerationMode.vulkan;
