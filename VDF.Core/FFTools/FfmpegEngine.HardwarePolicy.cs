@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Linq;
 using System.Threading;
 using FFmpeg.AutoGen;
+using VDF.Core.FFTools.FFmpegNative;
 using VDF.Core.Utils;
 
 namespace VDF.Core.FFTools {
@@ -453,6 +454,41 @@ namespace VDF.Core.FFTools {
 			return deviceType == AVHWDeviceType.AV_HWDEVICE_TYPE_NONE ? "configured-off" : "requested";
 		}
 
+		// Match the upstream platform preference, but probe through the fork's shared-device
+		// cache so D3D11VA does not pay for a second device. Never probe Vulkan in-process.
+		internal static AVHWDeviceType[] AutoHardwareCandidates =>
+			OperatingSystem.IsMacOS() ? [AVHWDeviceType.AV_HWDEVICE_TYPE_VIDEOTOOLBOX] :
+			OperatingSystem.IsWindows() ? [AVHWDeviceType.AV_HWDEVICE_TYPE_D3D11VA, AVHWDeviceType.AV_HWDEVICE_TYPE_DXVA2] :
+			[AVHWDeviceType.AV_HWDEVICE_TYPE_VAAPI];
+
+		internal static AVHWDeviceType PickAutoHardwareDevice(IEnumerable<AVHWDeviceType> candidates, Func<AVHWDeviceType, bool> canOpen) =>
+			candidates.FirstOrDefault(canOpen, AVHWDeviceType.AV_HWDEVICE_TYPE_NONE);
+
+		static readonly Lazy<AVHWDeviceType> AutoHardwareDeviceType = new(() => {
+			var picked = PickAutoHardwareDevice(AutoHardwareCandidates, CanOpenHardwareDevice);
+			Logger.Instance.Info($"Native hardware acceleration 'auto': using {picked}.");
+			return picked;
+		});
+
+		internal static bool CanOpenHardwareDevice(AVHWDeviceType type) =>
+			SharedHardwareDevice.CanProbeDevice(type, OperatingSystem.IsLinux(),
+				SharedHardwareDevice.VaapiAutoAvailable, TryOpenHardwareDevice);
+
+		static unsafe bool TryOpenHardwareDevice(AVHWDeviceType type) {
+			AVBufferRef* device = null;
+			try {
+				device = SharedHardwareDevice.Acquire(type);
+				return device != null;
+			}
+			catch (FFInvalidExitCodeException) {
+				return false;
+			}
+			finally {
+				if (device != null)
+					ffmpeg.av_buffer_unref(&device);
+			}
+		}
+
 		internal static AVHWDeviceType GetConfiguredHardwareDeviceType(bool enableHardwareAcceleration = true) {
 			if (!enableHardwareAcceleration || HardwareDisabledForSession)
 				return AVHWDeviceType.AV_HWDEVICE_TYPE_NONE;
@@ -481,6 +517,7 @@ namespace VDF.Core.FFTools {
 				FFHardwareAccelerationMode.d3d11va => AVHWDeviceType.AV_HWDEVICE_TYPE_D3D11VA,
 				FFHardwareAccelerationMode.drm => AVHWDeviceType.AV_HWDEVICE_TYPE_DRM,
 				FFHardwareAccelerationMode.mediacodec => AVHWDeviceType.AV_HWDEVICE_TYPE_MEDIACODEC,
+				FFHardwareAccelerationMode.auto when FFmpegHelper.CanLoadNativeLibraries => AutoHardwareDeviceType.Value,
 				_ => AVHWDeviceType.AV_HWDEVICE_TYPE_NONE
 			};
 		}

@@ -14,6 +14,8 @@
 // */
 //
 
+using System.Linq;
+using System.Runtime.InteropServices;
 using FFmpeg.AutoGen;
 using VDF.Core.Utils;
 using VorticeID3D11Device = Vortice.Direct3D11.ID3D11Device;
@@ -53,12 +55,55 @@ namespace VDF.Core.FFTools.FFmpegNative {
 			&& OperatingSystem.IsWindows()
 			&& !IsEnvFlagSet(DisableEnvVar);
 
+		// Some shared FFmpeg distributions use implib-gen stubs for VAAPI. A
+		// missing SONAME can call abort() inside the generated C code, rather
+		// than return an FFmpeg error that managed fallback could catch.
+		internal static bool HasVaapiLibraries(bool useX11, Func<string, bool> canLoad) =>
+			canLoad("libva.so.2") && canLoad("libva-drm.so.2") && canLoad("libdrm.so.2") &&
+			(!useX11 || canLoad("libva-x11.so.2"));
+
+		internal static bool CanProbeDevice(AVHWDeviceType type, bool isLinux,
+			Func<bool> vaapiAvailable, Func<AVHWDeviceType, bool> probe) =>
+			(!isLinux || type != AVHWDeviceType.AV_HWDEVICE_TYPE_VAAPI || vaapiAvailable()) && probe(type);
+
+		static bool CanLoadSystemLibrary(string name) {
+			if (!NativeLibrary.TryLoad(name, out nint handle))
+				return false;
+			NativeLibrary.Free(handle);
+			return true;
+		}
+
+		// Installation dependencies stay stable for a process. Avoid opening
+		// system libraries on every decoder; an automatic probe never runs on
+		// headless hosts with no DRM device.
+		static readonly Lazy<bool> VaapiLibrariesAvailable = new(() =>
+			HasVaapiLibraries(!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DISPLAY")), CanLoadSystemLibrary));
+
+		internal static bool LinuxVaapiLibrariesAvailable => VaapiLibrariesAvailable.Value;
+
+		// Nonstandard remote/X11-only setups without a visible DRM node may
+		// need explicit VAAPI; auto conservatively chooses software for them.
+		internal static bool VaapiAutoAvailable() {
+			try {
+				return Directory.Exists("/dev/dri") &&
+					(Directory.EnumerateFileSystemEntries("/dev/dri", "renderD*").Any() ||
+						Directory.EnumerateFileSystemEntries("/dev/dri", "card*").Any()) &&
+					LinuxVaapiLibrariesAvailable;
+			}
+			catch (IOException) { return false; }
+			catch (UnauthorizedAccessException) { return false; }
+		}
+
 		/// <summary>
 		/// Returns a hardware device reference owned by the caller (for <c>AVCodecContext.hw_device_ctx</c>,
 		/// which <c>avcodec_free_context</c> releases). Throws with the <c>av_hwdevice_ctx_create</c>
 		/// error text when no device can be created, as before.
 		/// </summary>
 		internal static AVBufferRef* Acquire(AVHWDeviceType deviceType) {
+			// Explicit native VAAPI must also fail through the normal software
+			// retry rather than crash a process if the optional libs are absent.
+			if (OperatingSystem.IsLinux() && deviceType == AVHWDeviceType.AV_HWDEVICE_TYPE_VAAPI && !LinuxVaapiLibrariesAvailable)
+				throw new FFInvalidExitCodeException("av_hwdevice_ctx_create(VAAPI) failed: required VAAPI device libraries are missing (libva/libva-drm/libdrm, and libva-x11 for X11).");
 			if (!IsSharingEnabled(deviceType))
 				return CreateDevice(deviceType);
 

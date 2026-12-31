@@ -220,7 +220,9 @@ public sealed class PlaybackEndpointTests : IDisposable {
 	public void NativeSingleAndBatchTargets_AreRelativeToContainerStart_NotVideoStart() {
 		SkipWithoutFfmpeg();
 		Skip.If(!_fixture.NativeBindingAvailable, "FFmpeg native libraries not available");
-		string video = Make("offset.mp4", "-vf", "setpts=PTS+0.4/TB", "-c:v", "libx264",
+		// Matroska retains the timestamp offset on newer FFmpeg versions too; the
+		// MOV muxer may normalize it to zero. Keep the fixture assertions unchanged.
+		string video = Make("offset.mkv", "-vf", "setpts=PTS+0.4/TB", "-c:v", "libx264",
 			"-preset", "veryfast", "-g", "50", "-sc_threshold", "0", "-pix_fmt", "yuv420p", "-c:a", "aac",
 			"-output_ts_offset", "5");
 		var positions = new[] { TimeSpan.FromSeconds(0.8), TimeSpan.FromSeconds(2.8), TimeSpan.FromSeconds(4.8) };
