@@ -121,6 +121,29 @@ public class HardwareDecodeFallbackTests {
 		Assert.False(FfmpegEngine.NativeDisabledForSession);
 	}
 
+	[SkippableFact]
+	public void LinuxMissingVaapiLibraries_AutoAndExplicitVaapiStayInNativeSoftware() {
+		Skip.If(!OperatingSystem.IsLinux(), "Linux optional VAAPI library fixture");
+		Skip.If(!_fixture.NativeBindingAvailable || _fixture.H264_8bit == null, "native H264 fixture unavailable");
+		Skip.If(SharedHardwareDevice.LinuxVaapiLibrariesAvailable, "VAAPI system libraries installed");
+		using var guard = new FfmpegStaticStateGuard();
+		FfmpegEngine.UseNativeBinding = true;
+		FfmpegEngine.CustomFFArguments = string.Empty;
+		FfmpegEngine.HardwareAccelerationMode = FFHardwareAccelerationMode.auto;
+		Assert.Equal(AVHWDeviceType.AV_HWDEVICE_TYPE_NONE, FfmpegEngine.GetConfiguredHardwareDeviceType());
+
+		using var log = new LogCollector();
+		var entry = new FileEntry(_fixture.H264_8bit!) {
+			mediaInfo = FFProbeEngine.GetMediaInfo(_fixture.H264_8bit!, false)
+		};
+		FfmpegEngine.HardwareAccelerationMode = FFHardwareAccelerationMode.vaapi;
+		Assert.True(FfmpegEngine.GetGrayBytesFromVideo(entry, [0.25f, 0.75f], 0, extendedLogging: true));
+		Assert.Equal(2, entry.grayBytes.Count);
+		Assert.True(log.Any("decoded it in software instead"));
+		Assert.False(log.Any("Failed using native FFmpeg binding"));
+		Assert.False(FfmpegEngine.NativeDisabledForSession);
+	}
+
 	// A separate hardware-only assertion; CPU-only CI may skip this, but a
 	// supported GPU must actually receive hardware frames when auto is chosen.
 	[SkippableFact]

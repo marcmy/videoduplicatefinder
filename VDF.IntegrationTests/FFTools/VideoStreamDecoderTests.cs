@@ -105,16 +105,10 @@ public class VideoStreamDecoderTests {
 	}
 
 	// The usual hardware devices; the first that opens on the machine running the tests.
-	static unsafe AVHWDeviceType? AnyHardwareDevice() {
-		foreach (AVHWDeviceType type in new[] { AVHWDeviceType.AV_HWDEVICE_TYPE_D3D11VA, AVHWDeviceType.AV_HWDEVICE_TYPE_DXVA2,
-			AVHWDeviceType.AV_HWDEVICE_TYPE_VIDEOTOOLBOX, AVHWDeviceType.AV_HWDEVICE_TYPE_VAAPI, AVHWDeviceType.AV_HWDEVICE_TYPE_CUDA }) {
-			AVBufferRef* device = null;
-			int ret = ffmpeg.av_hwdevice_ctx_create(&device, type, null, null, 0);
-			ffmpeg.av_buffer_unref(&device);
-			if (ret >= 0)
-				return type;
-		}
-		return null;
+	static AVHWDeviceType? AnyHardwareDevice() {
+		var selected = FfmpegEngine.PickAutoHardwareDevice(FfmpegEngine.AutoHardwareCandidates,
+			FfmpegEngine.CanOpenHardwareDevice);
+		return selected == AVHWDeviceType.AV_HWDEVICE_TYPE_NONE ? null : selected;
 	}
 
 	/// <summary>

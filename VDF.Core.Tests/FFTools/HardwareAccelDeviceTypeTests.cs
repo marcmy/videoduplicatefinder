@@ -16,6 +16,7 @@
 
 using FFmpeg.AutoGen;
 using VDF.Core.FFTools;
+using VDF.Core.FFTools.FFmpegNative;
 
 namespace VDF.Core.Tests.FFTools;
 
@@ -81,5 +82,48 @@ public class HardwareAccelDeviceTypeTests : IDisposable {
 		Assert.True(FfmpegEngine.HardwareDisabledForSession);
 		Assert.Equal(AVHWDeviceType.AV_HWDEVICE_TYPE_NONE, FfmpegEngine.GetConfiguredHardwareDeviceType());
 	}
+
+
+	[Theory]
+	[InlineData("libva.so.2")]
+	[InlineData("libva-drm.so.2")]
+	[InlineData("libdrm.so.2")]
+	[InlineData("libva-x11.so.2")]
+	public void Auto_LinuxVaapiMissingLoaderDependency_NeverProbesNativeDevice(string missing) {
+		var asked = new List<string>();
+		bool probeCalled = false;
+		var device = FfmpegEngine.PickAutoHardwareDevice([AVHWDeviceType.AV_HWDEVICE_TYPE_VAAPI], type =>
+			SharedHardwareDevice.CanProbeDevice(type, true,
+				() => SharedHardwareDevice.HasVaapiLibraries(true, lib => {
+					asked.Add(lib);
+					return lib != missing;
+				}),
+				_ => { probeCalled = true; return true; }));
+		Assert.Contains(missing, asked);
+		Assert.False(probeCalled);
+		Assert.Equal(AVHWDeviceType.AV_HWDEVICE_TYPE_NONE, device);
+	}
+
+	[Fact]
+	public void Auto_LinuxVaapiPresentLibraries_StillRequiresActualDeviceProbe() {
+		bool called = false;
+		Assert.False(SharedHardwareDevice.CanProbeDevice(AVHWDeviceType.AV_HWDEVICE_TYPE_VAAPI, true,
+			() => SharedHardwareDevice.HasVaapiLibraries(false, _ => true),
+			_ => { called = true; return false; }));
+		Assert.True(called);
+	}
+
+	[Theory]
+	[InlineData(AVHWDeviceType.AV_HWDEVICE_TYPE_D3D11VA)]
+	[InlineData(AVHWDeviceType.AV_HWDEVICE_TYPE_VIDEOTOOLBOX)]
+	public void Auto_OtherPlatforms_DoNotRequireVaapiLibraries(AVHWDeviceType type) =>
+		Assert.True(SharedHardwareDevice.CanProbeDevice(type, false,
+			() => throw new InvalidOperationException("not a Linux VAAPI probe"), _ => true));
+
+
+	[Fact]
+	public void Auto_LinuxVaapiNoDeviceNode_NeverProbes() =>
+		Assert.False(SharedHardwareDevice.CanProbeDevice(AVHWDeviceType.AV_HWDEVICE_TYPE_VAAPI, true,
+			() => false, _ => throw new InvalidOperationException("no visible DRM device")));
 
 }

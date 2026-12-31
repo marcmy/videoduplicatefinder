@@ -470,7 +470,11 @@ namespace VDF.Core.FFTools {
 			return picked;
 		});
 
-		static unsafe bool CanOpenHardwareDevice(AVHWDeviceType type) {
+		internal static bool CanOpenHardwareDevice(AVHWDeviceType type) =>
+			SharedHardwareDevice.CanProbeDevice(type, OperatingSystem.IsLinux(),
+				SharedHardwareDevice.VaapiAutoAvailable, TryOpenHardwareDevice);
+
+		static unsafe bool TryOpenHardwareDevice(AVHWDeviceType type) {
 			AVBufferRef* device = null;
 			try {
 				device = SharedHardwareDevice.Acquire(type);
