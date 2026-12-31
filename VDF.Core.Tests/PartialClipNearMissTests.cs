@@ -39,6 +39,7 @@ public class PartialClipNearMissTests : IDisposable {
 	public PartialClipNearMissTests() {
 		// The pair cache lives next to the database.
 		Directory.CreateDirectory(dbFolder);
+		Directory.CreateDirectory(folder);
 		DatabaseUtils.CustomDatabaseFolder = dbFolder;
 		DatabaseUtils.InvalidateDatabaseFolder();
 	}
@@ -49,13 +50,13 @@ public class PartialClipNearMissTests : IDisposable {
 		DatabaseUtils.CustomDatabaseFolder = null;
 		DatabaseUtils.InvalidateDatabaseFolder();
 		try { Directory.Delete(dbFolder, recursive: true); } catch (Exception) { }
+		try { Directory.Delete(folder, recursive: true); } catch (Exception) { }
 	}
 
 	FileEntry Add(string name, uint[] fingerprint) {
-		var entry = new FileEntry {
-			_Path = Path.Combine(folder, name),
-			Folder = folder,
-			FileSize = 1,
+		string path = Path.Combine(folder, name);
+		File.WriteAllBytes(path, new byte[1]); // synthetic decoder fixtures, real filesystem metadata
+		var entry = new FileEntry(path) {
 			invalid = false,
 			AudioFingerprint = fingerprint,
 			mediaInfo = new MediaInfo { Duration = TimeSpan.FromSeconds(fingerprint.Length) },
@@ -434,7 +435,9 @@ public class PartialClipNearMissTests : IDisposable {
 
 		DatabaseUtils.Database.Remove(first);
 		DatabaseUtils.Database.Remove(clip);
-		clip.Path = Path.Combine(folder, "renamed.mp4");
+		string renamed = Path.Combine(folder, "renamed.mp4");
+		File.Move(clip.Path, renamed);
+		clip.Path = renamed;
 		DatabaseUtils.Database.Add(clip);
 		AddSourceOf(clip, source, "new source.mp4");
 		(engine, read) = ScanWithFrames(_ => null);
@@ -581,6 +584,64 @@ public class PartialClipNearMissTests : IDisposable {
 		Assert.Single(ScanWithFrames(_ => FramesFromHalfASecondBefore(source, 11)).read);
 		using var store = AudioFrameStore.Open(AudioFrameStore.FilePath);
 		Assert.Equal(1, store!.Count);
+	}
+
+	[Fact]
+	public void NewlyCachedFrames_AreReferencedByCheckpointedDatabase() {
+		uint[] source = RandomBlocks(60);
+		Add("source.mp4", source);
+		uint[] frames = FramesFromHalfASecondBefore(source, 11);
+		var clip = Add("clip.mp4", VDF.Core.Chromaprint.ChromaContext.AggregateSeconds(frames));
+		var (engine, read) = ScanWithFrames(_ => frames);
+		Assert.Single(read);
+		Assert.NotEqual(Guid.Empty, clip.AudioFrameCacheId);
+		Assert.True(engine.databaseUnsaved);
+		engine.SaveProgress();
+		Assert.True(File.Exists(Path.Combine(dbFolder, "ScannedFiles.db")));
+		Assert.True(DatabaseUtils.LoadDatabase());
+		var reloaded = Assert.Single(DatabaseUtils.Database, e => e.Path == clip.Path);
+		Assert.Equal(clip.AudioFrameCacheId, reloaded.AudioFrameCacheId);
+		using var store = AudioFrameStore.Open(AudioFrameStore.FilePath)!;
+		Assert.Equal(frames, store.TryGet(reloaded.AudioFrameCacheId, reloaded.AudioFingerprint!));
+	}
+
+	[Theory]
+	[InlineData(false)]
+	[InlineData(true)]
+	public async Task CompareOnly_StaleOrMissingClipDoesNotUseStoredFrames(bool missing) {
+		uint[] source = RandomBlocks(60);
+		Add("source.mp4", source);
+		uint[] frames = FramesFromHalfASecondBefore(source, 11);
+		var clip = Add("clip.mp4", VDF.Core.Chromaprint.ChromaContext.AggregateSeconds(frames));
+		Guid owner = clip.AudioFrameCacheId = Guid.NewGuid();
+		using (var store = AudioFrameStore.Open(AudioFrameStore.FilePath)!)
+			store.Put(owner, clip.AudioFingerprint!, frames);
+		if (missing)
+			File.Delete(clip.Path);
+		else {
+			File.WriteAllBytes(clip.Path, new byte[] { 1 }); // same size, different bytes and newer mtime
+			File.SetLastWriteTimeUtc(clip.Path, clip.DateModified.AddHours(1));
+		}
+		var engine = NewEngine(_ => null);
+		engine.extractShiftedFingerprints = null;
+		engine.Settings.CustomDatabaseFolder = dbFolder;
+		engine.Settings.IncludeNonExistingFiles = true;
+		int decoded = 0;
+		engine.extractFrameFingerprints = (_, _) => {
+			Interlocked.Increment(ref decoded);
+			return frames;
+		};
+		await engine.RunCompare(continuesSearch: false).WaitAsync(TimeSpan.FromSeconds(30));
+		Assert.Empty(engine.Duplicates);
+		Assert.Equal(0, decoded);
+		Assert.Equal(missing ? owner : Guid.Empty, clip.AudioFrameCacheId);
+
+		// Restore the previously recorded file; an unsettled pair can still match on the next compare.
+		File.WriteAllBytes(clip.Path, new byte[1]);
+		File.SetLastWriteTimeUtc(clip.Path, clip.DateModified);
+		await engine.RunCompare(continuesSearch: false).WaitAsync(TimeSpan.FromSeconds(30));
+		Assert.Contains(engine.Duplicates, d => d.Path == clip.Path);
+		Assert.Equal(missing ? 0 : 1, decoded);
 	}
 
 	[Fact]

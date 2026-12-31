@@ -2955,16 +2955,38 @@ namespace VDF.Core {
 		internal Func<FileEntry, CancellationToken, uint[]?> extractFrameFingerprints = static (entry, ct) =>
 			File.Exists(entry.Path) ? ChromaprintEngine.ExtractFrameFingerprints(entry.Path, false, ct) : null;
 
+		/// <summary>Compare-only does not refresh the database metadata. A stale or unavailable clip must
+		/// not settle a near miss from its old frame cache; a subsequent full scan refreshes its analysis.</summary>
+		bool IsCurrentFrameSource(FileEntry clip) {
+			try {
+				var file = new FileInfo(clip.Path);
+				if (!file.Exists) return false; // offline is not proof that the clip changed
+				if (file.Length == clip.FileSize && file.LastWriteTimeUtc == clip.DateModified)
+					return true;
+				if (clip.AudioFrameCacheId != Guid.Empty) {
+					clip.AudioFrameCacheId = Guid.Empty;
+					databaseUnsaved = true;
+				}
+				Logger.Instance.Warn($"Partial clip detection: the clip changed since it was scanned: {clip.Path}");
+			}
+			catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { }
+			return false;
+		}
+
 		/// <summary>A clip's fingerprints for the near-miss check, from the store when it has them, otherwise from the file.</summary>
 		uint[][]? GetShiftedFingerprints(FileEntry clip, AudioFrameStore? frameStore, CancellationToken ct) {
 			if (extractShiftedFingerprints != null)
 				return extractShiftedFingerprints(clip, ct);
+			if (!IsCurrentFrameSource(clip))
+				return null;
 			if (frameStore?.TryGet(clip.AudioFrameCacheId, clip.AudioFingerprint!) is { } stored)
-				return ChromaprintEngine.ShiftedFingerprints(stored);
+				return IsCurrentFrameSource(clip) ? ChromaprintEngine.ShiftedFingerprints(stored) : null;
 			if (extractFrameFingerprints(clip, ct) is not { } frames)
 				return null;
 			uint[][] shifted = ChromaprintEngine.ShiftedFingerprints(frames);
 			if (IsCompleteRead(shifted, clip)) {
+				if (!IsCurrentFrameSource(clip))
+					return null;
 				// A complete read whose aggregate differs may be a changed source. Do not settle
 				// its old pair or store frames against the stale fingerprint.
 				if (!Chromaprint.ChromaContext.AggregateSeconds(frames).AsSpan().SequenceEqual(clip.AudioFingerprint)) {
@@ -2972,8 +2994,10 @@ namespace VDF.Core {
 					return null;
 				}
 				if (frameStore != null) {
-					if (clip.AudioFrameCacheId == Guid.Empty)
+					if (clip.AudioFrameCacheId == Guid.Empty) {
 						clip.AudioFrameCacheId = Guid.NewGuid();
+						databaseUnsaved = true;
+					}
 					frameStore.Put(clip.AudioFrameCacheId, clip.AudioFingerprint!, frames);
 				}
 			}
@@ -2993,8 +3017,8 @@ namespace VDF.Core {
 		/// that takes are not in the database, where every file's would be held in memory for the few pairs
 		/// that need them, but in <see cref="AudioFrameStore"/>, which costs disk space only. It is filled by
 		/// the reads that happen anyway instead of a full audio pass over the library: a clip without stored
-		/// frames has its audio read here, once. Changes nothing on the entries: a clip that cannot be read
-		/// now keeps the fingerprint it has. Also returns the pairs that got no second look (unreadable clip,
+		/// frames has its audio read here, once. Only frame-cache provenance on the entry may change;
+		/// a clip that cannot be read keeps its original fingerprint. Also returns the pairs that got no second look (unreadable clip,
 		/// Stop): the pair cache must not take those for "compared, no match".
 		/// </summary>
 		(List<(int sourceIdx, int clipIdx, float sim, double offsetSec)> Found, List<(int sourceIdx, int clipIdx)> Open) RecheckNearMisses(
