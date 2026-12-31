@@ -573,7 +573,13 @@ namespace VDF.Core {
 				// A stop during the file walk has nothing worth comparing yet: only a stop
 				// once fingerprinting has begun may finish with partial results.
 				bool fingerprintingStarted = !scan.IsCancellationRequested;
-				Action progressSaves = BeginProgressSaves(SaveGatheringProgress);
+				// The scan's own: a stopped scan that is still finishing must not close or use the next one's.
+				AudioFrameStore? frameStore = null;
+				Action progressSaves = BeginProgressSaves(() => {
+					// Before the database: the audio of a file that has its fingerprint there is not read again.
+					frameStore?.Flush();
+					SaveGatheringProgress();
+				});
 				try {
 					if (!scan.IsCancellationRequested && Settings.UseAiMatching) {
 						unionEmbeddingStore = AI.UnionEmbeddingStore.Load();
@@ -585,8 +591,13 @@ namespace VDF.Core {
 						}
 					}
 					Logger.Instance.Info(T("Log.GatheringMediaInfo"));
-					if (!scan.IsCancellationRequested)
-						await GatherInfos();
+					if (!scan.IsCancellationRequested) {
+						if (Settings.EnablePartialClipDetection)
+							frameStore = await Task.Run(OpenFrameStore);
+						await GatherInfos(frameStore);
+						if (frameStore != null && !scan.IsCancellationRequested)
+							await Task.Run(() => PruneFrameStore(frameStore, scan.Token));
+					}
 					if (aiEmbeddingPipeline != null) {
 						// The bounded queue keeps this drain short, but on a slow CPU a few
 						// hundred frames can still be pending — give the wait its own stage.
@@ -598,6 +609,7 @@ namespace VDF.Core {
 				}
 				finally {
 					filesFoundThisScan = null;
+					frameStore?.Dispose();
 					aiEmbeddingPipeline?.Dispose();
 					aiEmbeddingPipeline = null;
 				}
@@ -672,6 +684,22 @@ namespace VDF.Core {
 			Logger.Instance.Info(T("Log.DatabaseCheckpoint", DatabaseUtils.Database.Count));
 		}
 
+		/// <summary>Opening reads through the whole file, which shows as a stage of its own once that can take a while.</summary>
+		AudioFrameStore? OpenFrameStore() {
+			var file = new FileInfo(AudioFrameStore.FilePath);
+			if (file.Exists && file.Length >= frameStoreSizeWorthAStage)
+				InitProgress(1, T("Scan.Stage.AudioFrames"));
+			return AudioFrameStore.Open(file.FullName);
+		}
+		internal long frameStoreSizeWorthAStage = 100L << 20;
+
+		void PruneFrameStore(AudioFrameStore store, CancellationToken ct) =>
+			store.Prune(DatabaseUtils.Database.Where(e => e.AudioFingerprint?.Length > 0).Select(e => (e.AudioFrameCacheId, e.AudioFingerprint!)), (done, total) => {
+				if (done == 0)
+					InitProgress(total, T("Scan.Stage.AudioFrames"));
+				else
+					IncrementProgress(string.Empty);
+			}, ct);
 
 		public async void StartCompare() => await RunCompare(continuesSearch: false);
 
@@ -1295,6 +1323,9 @@ namespace VDF.Core {
 				if (osHash != null && osHash == dbEntry.OsHash) {
 					// Same bytes, just re-dated: keep the analysis and refresh the timestamps
 					// so the next scan doesn't re-verify.
+					// The fast head/tail hash is not full-content proof for the new frame cache.
+					if (dbEntry.DateModified != fEntry.DateModified)
+						dbEntry.AudioFrameCacheId = Guid.Empty;
 					dbEntry.DateCreated = fEntry.DateCreated;
 					dbEntry.DateModified = fEntry.DateModified;
 				}
@@ -1457,6 +1488,8 @@ namespace VDF.Core {
 			string oldPath = match.Path;
 			DatabaseUtils.Database.Remove(match);
 			match.Path = fEntry.Path;
+			if (match.DateModified != fEntry.DateModified)
+				match.AudioFrameCacheId = Guid.Empty;
 			match.DateCreated = fEntry.DateCreated;
 			match.DateModified = fEntry.DateModified;
 			match.FileSize = fEntry.FileSize;
@@ -1662,7 +1695,7 @@ namespace VDF.Core {
 			});
 		}
 
-		async Task GatherInfos() {
+		async Task GatherInfos(AudioFrameStore? frameStore) {
 			try {
 				// Cost for the time-remaining estimate: on a rescan almost every file finishes in
 				// microseconds from the cache, and the few that need decoding take the time, so
@@ -1766,7 +1799,7 @@ namespace VDF.Core {
 									try {
 										ExtractAudioFingerprint(entry, cancelationTokenSource.Token,
 											onProgress: p => ReportProgress(cachedAudioPath, audioStageLabel, (int)(p * 100), 100),
-											extendedLogging: Settings.ExtendedFFToolsLogging);
+											extendedLogging: Settings.ExtendedFFToolsLogging, frameStore: frameStore);
 									}
 									finally {
 										ScanCrashJournal.End();
@@ -1852,7 +1885,7 @@ namespace VDF.Core {
 							try {
 								ExtractAudioFingerprint(entry, cancelationTokenSource.Token,
 									onProgress: p => ReportProgress(audioPath, audioLabel, (int)(p * 100), 100),
-									extendedLogging: Settings.ExtendedFFToolsLogging);
+									extendedLogging: Settings.ExtendedFFToolsLogging, frameStore: frameStore);
 							}
 							finally {
 								ScanCrashJournal.End();
@@ -1922,8 +1955,9 @@ namespace VDF.Core {
 		}
 
 
-	internal static void ExtractAudioFingerprint(FileEntry entry, CancellationToken ct = default, Action<double>? onProgress = null, bool extendedLogging = false) {
-		uint[]? fp = FFTools.ChromaprintEngine.ExtractFingerprint(entry.Path, extendedLogging, ct, onProgress);
+	internal static void ExtractAudioFingerprint(FileEntry entry, CancellationToken ct = default, Action<double>? onProgress = null, bool extendedLogging = false, AudioFrameStore? frameStore = null) {
+		uint[]? frames = FFTools.ChromaprintEngine.ExtractFrameFingerprints(entry.Path, extendedLogging, ct, onProgress);
+		uint[]? fp = frames == null ? null : Chromaprint.ChromaContext.AggregateSeconds(frames);
 		if (fp == null && ct.IsCancellationRequested) {
 			// Stop/cancel mid-file is not a file error. Flagging here poisoned the entry
 			// permanently: both the AudioFingerprintError flag and the non-null empty
@@ -1932,6 +1966,7 @@ namespace VDF.Core {
 			return;
 		}
 		// A retry that works must not leave the file marked.
+		entry.AudioFrameCacheId = Guid.Empty;
 		entry.Flags.Set(EntryFlags.AudioFingerprintError, fp == null);
 		if (fp == null) {
 			// null = extraction failed (error or no audio stream)
@@ -1950,6 +1985,8 @@ namespace VDF.Core {
 		}
 		else {
 			entry.AudioFingerprint = fp;
+			entry.AudioFrameCacheId = Guid.NewGuid();
+			frameStore?.Put(entry.AudioFrameCacheId, fp, frames!);
 		}
 	}
 
@@ -2911,17 +2948,78 @@ namespace VDF.Core {
 		/// </summary>
 		internal const float PartialClipNearMissSimilarity = 0.7f;
 
-		/// <summary>Reads a clip's audio again for the near-miss check; replaceable so tests run without FFmpeg.</summary>
-		internal Func<FileEntry, CancellationToken, uint[][]?> extractShiftedFingerprints = static (entry, ct) =>
-			File.Exists(entry.Path) ? ChromaprintEngine.ExtractShiftedFingerprints(entry.Path, false, ct) : null;
+		/// <summary>Set by tests to give the near-miss check a clip's fingerprints without a store or FFmpeg.</summary>
+		internal Func<FileEntry, CancellationToken, uint[][]?>? extractShiftedFingerprints;
+
+		/// <summary>Reads a clip's audio again when its frames are not stored; replaceable so tests run without FFmpeg.</summary>
+		internal Func<FileEntry, CancellationToken, uint[]?> extractFrameFingerprints = static (entry, ct) =>
+			File.Exists(entry.Path) ? ChromaprintEngine.ExtractFrameFingerprints(entry.Path, false, ct) : null;
+
+		/// <summary>Compare-only does not refresh the database metadata. A stale or unavailable clip must
+		/// not settle a near miss from its old frame cache; a subsequent full scan refreshes its analysis.</summary>
+		bool IsCurrentFrameSource(FileEntry clip) {
+			try {
+				var file = new FileInfo(clip.Path);
+				if (!file.Exists) return false; // offline is not proof that the clip changed
+				if (file.Length == clip.FileSize && file.LastWriteTimeUtc == clip.DateModified)
+					return true;
+				if (clip.AudioFrameCacheId != Guid.Empty) {
+					clip.AudioFrameCacheId = Guid.Empty;
+					databaseUnsaved = true;
+				}
+				Logger.Instance.Warn($"Partial clip detection: the clip changed since it was scanned: {clip.Path}");
+			}
+			catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { }
+			return false;
+		}
+
+		/// <summary>A clip's fingerprints for the near-miss check, from the store when it has them, otherwise from the file.</summary>
+		uint[][]? GetShiftedFingerprints(FileEntry clip, AudioFrameStore? frameStore, CancellationToken ct) {
+			if (extractShiftedFingerprints != null)
+				return extractShiftedFingerprints(clip, ct);
+			if (!IsCurrentFrameSource(clip))
+				return null;
+			if (frameStore?.TryGet(clip.AudioFrameCacheId, clip.AudioFingerprint!) is { } stored)
+				return IsCurrentFrameSource(clip) ? ChromaprintEngine.ShiftedFingerprints(stored) : null;
+			if (extractFrameFingerprints(clip, ct) is not { } frames)
+				return null;
+			uint[][] shifted = ChromaprintEngine.ShiftedFingerprints(frames);
+			if (IsCompleteRead(shifted, clip)) {
+				if (!IsCurrentFrameSource(clip))
+					return null;
+				// A complete read whose aggregate differs may be a changed source. Do not settle
+				// its old pair or store frames against the stale fingerprint.
+				if (!Chromaprint.ChromaContext.AggregateSeconds(frames).AsSpan().SequenceEqual(clip.AudioFingerprint)) {
+					Logger.Instance.Warn($"Partial clip detection: the current audio fingerprint differs from its cached fingerprint: {clip.Path}");
+					return null;
+				}
+				if (frameStore != null) {
+					if (clip.AudioFrameCacheId == Guid.Empty) {
+						clip.AudioFrameCacheId = Guid.NewGuid();
+						databaseUnsaved = true;
+					}
+					frameStore.Put(clip.AudioFrameCacheId, clip.AudioFingerprint!, frames);
+				}
+			}
+			return shifted;
+		}
 
 		/// <summary>
-		/// Second chance for pairs that scored just below the threshold: reads each clip once more and
-		/// compares it at sub-second offsets against the source fingerprints already in the database (#935).
-		/// Storing finer fingerprints for every file would cost several times the memory and a full audio
-		/// pass over the library, for the few pairs that need them. Changes nothing on the entries: a clip
-		/// that cannot be read now keeps the fingerprint it has. Also returns the pairs that got no second
-		/// look (unreadable clip, Stop): the pair cache must not take those for "compared, no match".
+		/// A read cut short (a share that drops) still returns the blocks it got; only one about as long as
+		/// the stored fingerprint settles the clip. The shift and the block left out at the end cost up to two.
+		/// </summary>
+		static bool IsCompleteRead(uint[][] shifted, FileEntry clip) =>
+			shifted.All(fingerprint => fingerprint.Length >= clip.AudioFingerprint!.Length - 2);
+
+		/// <summary>
+		/// Second chance for pairs that scored just below the threshold: compares each clip at sub-second
+		/// offsets against the source fingerprints already in the database (#935). The finer fingerprints
+		/// that takes are not in the database, where every file's would be held in memory for the few pairs
+		/// that need them, but in <see cref="AudioFrameStore"/>, which costs disk space only. It is filled by
+		/// the reads that happen anyway instead of a full audio pass over the library: a clip without stored
+		/// frames has its audio read here, once. Only frame-cache provenance on the entry may change;
+		/// a clip that cannot be read keeps its original fingerprint. Also returns the pairs that got no second look (unreadable clip,
+		/// Stop): the pair cache must not take those for "compared, no match".
 		/// </summary>
 		(List<(int sourceIdx, int clipIdx, float sim, double offsetSec)> Found, List<(int sourceIdx, int clipIdx)> Open) RecheckNearMisses(
 			List<FileEntry> videos, IReadOnlyCollection<(int sourceIdx, int clipIdx)> nearMisses, float simThreshold,
@@ -2935,11 +3033,16 @@ namespace VDF.Core {
 			if (clips.Count == 0 || cancelationTokenSource.IsCancellationRequested)
 				return (new(), nearMisses.ToList());
 
-			Logger.Instance.Info($"Partial clip detection: {nearMisses.Count} pair(s) just below the threshold, reading the audio of {clips.Count} clip(s) again to compare them at sub-second offsets...");
+			using AudioFrameStore? frameStore = OpenFrameStore();
 			// Reading the file is the cost, as in GatherInfos: by the number of clips the estimate was hours off.
-			long ReadCost(int clipIdx) => Math.Max(1, videos[clipIdx].FileSize >> 20);
-			InitProgress(clips.Count, T("Scan.Stage.PartialNearMiss"), clips.Sum(c => ReadCost(c.Key)));
+			// Taken once: a clip that has been read is in the store from then on.
+			var readCost = clips.ToDictionary(c => c.Key, c =>
+				frameStore?.Contains(videos[c.Key].AudioFrameCacheId, videos[c.Key].AudioFingerprint!) == true ? 0 : Math.Max(1, videos[c.Key].FileSize >> 20));
+			int toRead = readCost.Values.Count(cost => cost > 0);
+			Logger.Instance.Info($"Partial clip detection: {nearMisses.Count} pair(s) just below the threshold, comparing their {clips.Count} clip(s) at sub-second offsets, the audio of {toRead} has to be read again...");
+			InitProgress(clips.Count, T("Scan.Stage.PartialNearMiss"), readCost.Values.Sum());
 			void SaveChecked() {
+				frameStore?.Flush();
 				// The checked pairs first: a match is added before its pair counts as checked, so no
 				// pair is saved as settled without the match it led to.
 				var open = nearMisses.Except(checkedPairs).ToList();
@@ -2960,16 +3063,13 @@ namespace VDF.Core {
 					uint[][]? shifted;
 					ScanCrashJournal.Begin(ScanCrashJournal.PhaseAudio, clip.Path);
 					try {
-						shifted = extractShiftedFingerprints(clip, cancelationTokenSource.Token);
+						shifted = GetShiftedFingerprints(clip, frameStore, cancelationTokenSource.Token);
 					}
 					finally {
 						ScanCrashJournal.End();
 					}
 					if (shifted != null) {
-						// A read cut short (a share that drops) still returns the blocks it got; only one about
-						// as long as the stored fingerprint settles the clip. The shift and the block left out
-						// at the end cost up to two.
-						bool complete = shifted.All(fingerprint => fingerprint.Length >= clip.AudioFingerprint!.Length - 2);
+						bool complete = IsCompleteRead(shifted, clip);
 						foreach (int sourceIdx in sources) {
 							var (sim, offsetSec) = CompareShiftedFingerprints(shifted, videos[sourceIdx].AudioFingerprint!, simThreshold);
 							if (sim >= simThreshold)
@@ -2978,7 +3078,7 @@ namespace VDF.Core {
 								checkedPairs.Add((sourceIdx, sources.Key));
 						}
 					}
-					IncrementProgress(Path.GetFileName(clip.Path), ReadCost(sources.Key));
+					IncrementProgress(Path.GetFileName(clip.Path), readCost[sources.Key]);
 				});
 			}
 			catch (OperationCanceledException) { }
@@ -2988,7 +3088,7 @@ namespace VDF.Core {
 		}
 
 		/// <summary>
-		/// Best match of a clip's shifted fingerprints (<see cref="ChromaprintEngine.ExtractShiftedFingerprints"/>)
+		/// Best match of a clip's shifted fingerprints (<see cref="ChromaprintEngine.ShiftedFingerprints"/>)
 		/// in a source. The offset is where the clip's own start lies in the source, never negative.
 		/// </summary>
 		internal static (float similarity, double offsetSec) CompareShiftedFingerprints(uint[][] shifted, uint[] source, float minSim = 0f) {

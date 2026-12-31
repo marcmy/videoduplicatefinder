@@ -19,7 +19,22 @@ using VDF.Core.FFTools.FFmpegNative;
 
 namespace VDF.Core.Tests.FFTools;
 
-public class FfmpegEngineTests {
+[Collection(nameof(NativeSwitchOffTests))] // isolate hardware capability and native health state from other scans/tests
+public class FfmpegEngineTests : IDisposable {
+	readonly FFHardwareAccelerationMode originalMode = FfmpegEngine.HardwareAccelerationMode;
+	readonly bool originalNativeBinding = FfmpegEngine.UseNativeBinding;
+
+	public FfmpegEngineTests() {
+		FfmpegEngine.ResetNativeBindingHealthForTests();
+		FfmpegEngine.ResetConfiguredHardwareDecodeAdaptiveStateForTests();
+	}
+
+	public void Dispose() {
+		FfmpegEngine.HardwareAccelerationMode = originalMode;
+		FfmpegEngine.UseNativeBinding = originalNativeBinding;
+		FfmpegEngine.ResetConfiguredHardwareDecodeAdaptiveStateForTests();
+	}
+
 	[Theory]
 	[InlineData("[av1 @ 000002] Your platform doesn't support hardware accelerated AV1 decoding. [AVHWDeviceContext @ 000002] Failed to create Direct3D device. Device setup failed for decoder on input stream #0:0 : Function not implemented")]
 	[InlineData("[h264 @ 000002] No device available for decoder: device type d3d11va needed for codec h264. Device setup failed for decoder on input stream #0:0")]

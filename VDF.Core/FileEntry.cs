@@ -88,6 +88,10 @@ namespace VDF.Core {
 		/// </summary>
 		[MemoryPackOrder(10)]
 		public string? OsHash;
+		// Order 11 was used by an interim embeddings schema and is reserved.
+		// A new identity is minted for each independently extracted audio fingerprint.
+		[MemoryPackInclude, MemoryPackOrder(12)]
+		internal Guid AudioFrameCacheId;
 		// Neural embeddings deliberately do NOT live on FileEntry: at library scale they
 		// would permanently bloat the main database and resident memory even for users who
 		// never enable AI matching. They are cached in the UnionEmbeddingStore sidecar
@@ -163,6 +167,7 @@ namespace VDF.Core {
 			grayBytes.Clear();
 			PHashes.Clear();
 			AudioFingerprint = null;
+			AudioFrameCacheId = Guid.Empty;
 			Flags.Set(EntryFlags.ThumbnailError | EntryFlags.MetadataError | EntryFlags.TooDark |
 				EntryFlags.NoAudioTrack | EntryFlags.AudioFingerprintError | EntryFlags.SilentAudioTrack, false);
 			invalid = true;

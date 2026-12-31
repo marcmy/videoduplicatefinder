@@ -72,6 +72,7 @@ public partial class FileEntryEmbeddingsTests {
 		Assert.Equal(1234, restored.FileSize);
 		Assert.Equal("abc123", restored.OsHash);
 		Assert.Equal(new uint[] { 1, 2, 3 }, restored.AudioFingerprint);
+		Assert.Equal(Guid.Empty, restored.AudioFrameCacheId);
 	}
 
 	[Fact]
@@ -82,12 +83,14 @@ public partial class FileEntryEmbeddingsTests {
 		var entry = new FileEntry { Folder = TestPaths.Local(@"D:\media") };
 		entry.Path = TestPaths.Local(@"D:\media\old.mp4");
 		entry.grayBytes[12.5] = new byte[] { 1, 2, 3 };
+		entry.AudioFrameCacheId = Guid.NewGuid();
 
 		byte[] payload = MemoryPackSerializer.Serialize(entry);
 
 		FileEntry? roundTripped = MemoryPackSerializer.Deserialize<FileEntry>(payload);
 		Assert.NotNull(roundTripped);
 		Assert.Equal(new byte[] { 1, 2, 3 }, roundTripped!.grayBytes[12.5]);
+		Assert.Equal(entry.AudioFrameCacheId, roundTripped.AudioFrameCacheId);
 
 		FileEntryWithEmbeddingsMember? asEmbeddingsBuild =
 			MemoryPackSerializer.Deserialize<FileEntryWithEmbeddingsMember>(payload);

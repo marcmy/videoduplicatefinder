@@ -21,7 +21,7 @@ namespace VDF.Core.Tests;
 
 /// <summary>
 /// #935: an excerpt cut between two one-second blocks of its source scores just below the
-/// threshold. The scan reads such a clip once more and compares it at sub-second offsets.
+/// threshold. The scan gives such a clip a second look at sub-second offsets.
 /// </summary>
 [Collection("DatabaseUtils")] // reads the shared static database and redirects the database folder
 public class PartialClipNearMissTests : IDisposable {
@@ -39,6 +39,7 @@ public class PartialClipNearMissTests : IDisposable {
 	public PartialClipNearMissTests() {
 		// The pair cache lives next to the database.
 		Directory.CreateDirectory(dbFolder);
+		Directory.CreateDirectory(folder);
 		DatabaseUtils.CustomDatabaseFolder = dbFolder;
 		DatabaseUtils.InvalidateDatabaseFolder();
 	}
@@ -49,13 +50,13 @@ public class PartialClipNearMissTests : IDisposable {
 		DatabaseUtils.CustomDatabaseFolder = null;
 		DatabaseUtils.InvalidateDatabaseFolder();
 		try { Directory.Delete(dbFolder, recursive: true); } catch (Exception) { }
+		try { Directory.Delete(folder, recursive: true); } catch (Exception) { }
 	}
 
 	FileEntry Add(string name, uint[] fingerprint) {
-		var entry = new FileEntry {
-			_Path = Path.Combine(folder, name),
-			Folder = folder,
-			FileSize = 1,
+		string path = Path.Combine(folder, name);
+		File.WriteAllBytes(path, new byte[1]); // synthetic decoder fixtures, real filesystem metadata
+		var entry = new FileEntry(path) {
 			invalid = false,
 			AudioFingerprint = fingerprint,
 			mediaInfo = new MediaInfo { Duration = TimeSpan.FromSeconds(fingerprint.Length) },
@@ -391,6 +392,285 @@ public class PartialClipNearMissTests : IDisposable {
 		Assert.False(File.Exists(PartialClipCache.FilePath));
 		Assert.False(File.Exists(PartialClipCache.InterruptedFilePath));
 		Assert.Equal(2, Scan(_ => ShiftedByHalfASecond(source, 11)).engine.Duplicates.Count);
+	}
+
+	/// <summary>Per-frame fingerprints of a clip cut half a second before <paramref name="block"/> of the source.</summary>
+	static uint[] FramesFromHalfASecondBefore(uint[] source, int block, int frames = 158) =>
+		// Without its first 4 frames the clip starts at the block; frames are 1365 samples apart at 11025 Hz.
+		// All frames of a second are alike here, so a shift next to the right one scores the same.
+		Enumerable.Range(0, frames).Select(i => i < 4 ? 0u : source[block + i * 1365 / 11025]).ToArray();
+
+	(ScanEngine engine, string[] read) ScanWithFrames(Func<FileEntry, uint[]?> read) {
+		reads.Clear();
+		var engine = new ScanEngine();
+		engine.Settings.EnablePartialClipDetection = true;
+		engine.Settings.PartialClipSimilarityThreshold = 0.8;
+		engine.Settings.PartialClipRequireVisualMatch = false; // no frame decoding in this test
+		engine.extractFrameFingerprints = (entry, _) => {
+			reads.Enqueue(Path.GetFileName(entry.Path));
+			return read(entry);
+		};
+		engine.ElapsedTimer.Start();
+		engine.ScanForPartialDuplicates();
+		return (engine, reads.ToArray());
+	}
+
+	/// <summary>Another source that <paramref name="clip"/> just misses, at 40.5 seconds.</summary>
+	FileEntry AddSourceOf(FileEntry clip, uint[] source, string name) {
+		uint[] blocks = RandomBlocks(90);
+		Array.Copy(source, 11, blocks, 41, ClipSeconds);
+		for (int i = 0; i < ClipSeconds; i++)
+			blocks[70 + i] = clip.AudioFingerprint![i] ^ 0xFF000000;
+		return Add(name, blocks);
+	}
+
+	[Fact]
+	public void NewSource_IsComparedWithoutReadingTheClipAgain_AlsoAfterTheClipWasRenamed() {
+		uint[] source = RandomBlocks(60);
+		var first = Add("source.mp4", source);
+		var clip = Add("clip.mp4", VDF.Core.Chromaprint.ChromaContext.AggregateSeconds(FramesFromHalfASecondBefore(source, 11)));
+		var (engine, read) = ScanWithFrames(_ => FramesFromHalfASecondBefore(source, 11));
+		Assert.Equal("clip.mp4", Assert.Single(read));
+		Assert.Equal(10.5, Assert.Single(engine.Duplicates, d => d.Path == clip.Path).PartialClipOffset.TotalSeconds, tolerance: 0.3);
+
+		DatabaseUtils.Database.Remove(first);
+		DatabaseUtils.Database.Remove(clip);
+		string renamed = Path.Combine(folder, "renamed.mp4");
+		File.Move(clip.Path, renamed);
+		clip.Path = renamed;
+		DatabaseUtils.Database.Add(clip);
+		AddSourceOf(clip, source, "new source.mp4");
+		(engine, read) = ScanWithFrames(_ => null);
+
+		Assert.Empty(read);
+		Assert.Equal(40.5, Assert.Single(engine.Duplicates, d => d.Path == clip.Path).PartialClipOffset.TotalSeconds, tolerance: 0.3);
+	}
+
+	/// <summary>
+	/// The next scan runs while the stopped one still reads a clip: it stores the audio it reads all the
+	/// same, and neither leaves the file open.
+	/// </summary>
+	[Fact]
+	public void ScanStartedWhileAStoppedOneStillReads_StoresTheAudio() {
+		uint[] source = RandomBlocks(60);
+		Add("source.mp4", source);
+		var clip = Add("clip.mp4", VDF.Core.Chromaprint.ChromaContext.AggregateSeconds(FramesFromHalfASecondBefore(source, 11)));
+		var engine = new ScanEngine();
+		engine.Settings.EnablePartialClipDetection = true;
+		engine.Settings.PartialClipSimilarityThreshold = 0.8;
+		engine.Settings.PartialClipRequireVisualMatch = false;
+		int read = 0;
+		engine.extractFrameFingerprints = (_, _) => {
+			if (Interlocked.Increment(ref read) > 1)
+				return FramesFromHalfASecondBefore(source, 11);
+			engine.cancelationTokenSource.Cancel();
+			engine.cancelationTokenSource = new CancellationTokenSource(); // what the next scan starts with
+			engine.ScanForPartialDuplicates();
+			return null; // the stopped read ends after it
+		};
+		engine.ElapsedTimer.Start();
+		engine.ScanForPartialDuplicates();
+
+		Assert.Equal(2, read);
+		Assert.Contains(engine.Duplicates, d => d.Path == clip.Path);
+		using (File.OpenHandle(AudioFrameStore.FilePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
+		using var store = AudioFrameStore.Open(AudioFrameStore.FilePath)!;
+		Assert.True(store.Contains(clip.AudioFrameCacheId, clip.AudioFingerprint!));
+	}
+
+	/// <summary>The real queued compare must not acquire or close a stopped worker's frame store.</summary>
+	[Theory]
+	[InlineData(false)]
+	[InlineData(true)]
+	public async Task QueuedReplacement_StoresFramesAfterStoppedReaderReleasesStore(bool keepPartial) {
+		uint[] source = RandomBlocks(60);
+		Add("source.mp4", source);
+		var clip = Add("clip.mp4", VDF.Core.Chromaprint.ChromaContext.AggregateSeconds(FramesFromHalfASecondBefore(source, 11)));
+		uint[] frames = FramesFromHalfASecondBefore(source, 11);
+		var engine = NewEngine(_ => null);
+		engine.extractShiftedFingerprints = null;
+		engine.Settings.CustomDatabaseFolder = dbFolder;
+		engine.Settings.KeepPartialResultsOnStop = keepPartial;
+		engine.Settings.MaxDegreeOfParallelism = 1;
+		var oldBusy = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+		var newBusy = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+		using ManualResetEventSlim oldResume = new(), newResume = new();
+		int read = 0, done = 0, aborted = 0;
+		engine.extractFrameFingerprints = (_, _) => {
+			if (Interlocked.Increment(ref read) == 1) {
+				oldBusy.TrySetResult();
+				oldResume.Wait(TimeSpan.FromSeconds(30));
+				return null; // canceled read leaves the near miss unsettled
+			}
+			newBusy.TrySetResult();
+			newResume.Wait(TimeSpan.FromSeconds(30));
+			return frames;
+		};
+		engine.ScanDone += (_, _) => Interlocked.Increment(ref done);
+		engine.ScanAborted += (_, _) => Interlocked.Increment(ref aborted);
+		Task oldScan = Task.CompletedTask, nextScan = Task.CompletedTask;
+		try {
+			oldScan = engine.RunCompare(continuesSearch: false);
+			await oldBusy.Task.WaitAsync(TimeSpan.FromSeconds(30));
+			var oldToken = engine.cancelationTokenSource;
+			nextScan = engine.RunCompare(continuesSearch: false);
+			Assert.True(oldToken.IsCancellationRequested);
+			Assert.Same(oldToken, engine.cancelationTokenSource);
+			Assert.False(newBusy.Task.IsCompleted);
+			Assert.False(nextScan.IsCompleted);
+			Assert.Equal((0, 0), (aborted, done));
+
+			oldResume.Set();
+			await oldScan.WaitAsync(TimeSpan.FromSeconds(30));
+			await newBusy.Task.WaitAsync(TimeSpan.FromSeconds(30));
+			Assert.NotSame(oldToken, engine.cancelationTokenSource);
+			Assert.False(engine.cancelationTokenSource.IsCancellationRequested);
+			Assert.Equal((0, 0), (aborted, done));
+		}
+		finally {
+			oldResume.Set();
+			newResume.Set();
+			await Task.WhenAll(oldScan, nextScan).WaitAsync(TimeSpan.FromSeconds(30));
+		}
+		Assert.Equal(2, read);
+		Assert.Equal((0, 1), (aborted, done));
+		Assert.False(engine.ResultsArePartial);
+		Assert.Contains(engine.Duplicates, d => d.Path == clip.Path);
+		using (File.OpenHandle(AudioFrameStore.FilePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
+		using var store = AudioFrameStore.Open(AudioFrameStore.FilePath)!;
+		Assert.Equal(frames, store.TryGet(clip.AudioFrameCacheId, clip.AudioFingerprint!));
+	}
+
+	[Theory]
+	[InlineData(true)]
+	[InlineData(false)]
+	public void OpeningALargeStore_ShowsAsAStage(bool large) {
+		uint[] source = RandomBlocks(60);
+		Add("source.mp4", source);
+		Add("clip.mp4", Excerpt(source, 10, NearMissBits));
+		using (AudioFrameStore.Open(AudioFrameStore.FilePath)) { }
+		var engine = NewEngine(_ => null);
+		if (large)
+			engine.frameStoreSizeWorthAStage = 1;
+		var stages = new ConcurrentQueue<string>();
+		engine.Progress += (_, p) => stages.Enqueue(p.CurrentStage);
+
+		engine.ScanForPartialDuplicates();
+
+		Assert.Equal(large, stages.Contains("preparing the stored audio fingerprints"));
+	}
+
+	[Fact]
+	public void ChangedClip_IsReadAgain() {
+		uint[] source = RandomBlocks(60);
+		Add("source.mp4", source);
+		var clip = Add("clip.mp4", VDF.Core.Chromaprint.ChromaContext.AggregateSeconds(FramesFromHalfASecondBefore(source, 11)));
+		ScanWithFrames(_ => FramesFromHalfASecondBefore(source, 11));
+
+		clip.AudioFingerprint = VDF.Core.Chromaprint.ChromaContext.AggregateSeconds(FramesFromHalfASecondBefore(source, 31));
+		var (engine, read) = ScanWithFrames(_ => FramesFromHalfASecondBefore(source, 31));
+
+		Assert.Single(read);
+		Assert.Equal(30.5, Assert.Single(engine.Duplicates, d => d.Path == clip.Path).PartialClipOffset.TotalSeconds, tolerance: 0.3);
+	}
+
+	[Fact]
+	public void ReadCutShort_IsNotStored() {
+		uint[] source = RandomBlocks(60);
+		Add("source.mp4", source);
+		Add("clip.mp4", VDF.Core.Chromaprint.ChromaContext.AggregateSeconds(FramesFromHalfASecondBefore(source, 11)));
+		ScanWithFrames(_ => FramesFromHalfASecondBefore(source, 11, frames: 60));
+
+		Assert.Single(ScanWithFrames(_ => FramesFromHalfASecondBefore(source, 11)).read);
+		using var store = AudioFrameStore.Open(AudioFrameStore.FilePath);
+		Assert.Equal(1, store!.Count);
+	}
+
+	[Fact]
+	public void NewlyCachedFrames_AreReferencedByCheckpointedDatabase() {
+		uint[] source = RandomBlocks(60);
+		Add("source.mp4", source);
+		uint[] frames = FramesFromHalfASecondBefore(source, 11);
+		var clip = Add("clip.mp4", VDF.Core.Chromaprint.ChromaContext.AggregateSeconds(frames));
+		var (engine, read) = ScanWithFrames(_ => frames);
+		Assert.Single(read);
+		Assert.NotEqual(Guid.Empty, clip.AudioFrameCacheId);
+		Assert.True(engine.databaseUnsaved);
+		engine.SaveProgress();
+		Assert.True(File.Exists(Path.Combine(dbFolder, "ScannedFiles.db")));
+		Assert.True(DatabaseUtils.LoadDatabase());
+		var reloaded = Assert.Single(DatabaseUtils.Database, e => e.Path == clip.Path);
+		Assert.Equal(clip.AudioFrameCacheId, reloaded.AudioFrameCacheId);
+		using var store = AudioFrameStore.Open(AudioFrameStore.FilePath)!;
+		Assert.Equal(frames, store.TryGet(reloaded.AudioFrameCacheId, reloaded.AudioFingerprint!));
+	}
+
+	[Theory]
+	[InlineData(false)]
+	[InlineData(true)]
+	public async Task CompareOnly_StaleOrMissingClipDoesNotUseStoredFrames(bool missing) {
+		uint[] source = RandomBlocks(60);
+		Add("source.mp4", source);
+		uint[] frames = FramesFromHalfASecondBefore(source, 11);
+		var clip = Add("clip.mp4", VDF.Core.Chromaprint.ChromaContext.AggregateSeconds(frames));
+		Guid owner = clip.AudioFrameCacheId = Guid.NewGuid();
+		using (var store = AudioFrameStore.Open(AudioFrameStore.FilePath)!)
+			store.Put(owner, clip.AudioFingerprint!, frames);
+		if (missing)
+			File.Delete(clip.Path);
+		else {
+			File.WriteAllBytes(clip.Path, new byte[] { 1 }); // same size, different bytes and newer mtime
+			File.SetLastWriteTimeUtc(clip.Path, clip.DateModified.AddHours(1));
+		}
+		var engine = NewEngine(_ => null);
+		engine.extractShiftedFingerprints = null;
+		engine.Settings.CustomDatabaseFolder = dbFolder;
+		engine.Settings.IncludeNonExistingFiles = true;
+		int decoded = 0;
+		engine.extractFrameFingerprints = (_, _) => {
+			Interlocked.Increment(ref decoded);
+			return frames;
+		};
+		await engine.RunCompare(continuesSearch: false).WaitAsync(TimeSpan.FromSeconds(30));
+		Assert.Empty(engine.Duplicates);
+		Assert.Equal(0, decoded);
+		Assert.Equal(missing ? owner : Guid.Empty, clip.AudioFrameCacheId);
+
+		// Restore the previously recorded file; an unsettled pair can still match on the next compare.
+		File.WriteAllBytes(clip.Path, new byte[1]);
+		File.SetLastWriteTimeUtc(clip.Path, clip.DateModified);
+		await engine.RunCompare(continuesSearch: false).WaitAsync(TimeSpan.FromSeconds(30));
+		Assert.Contains(engine.Duplicates, d => d.Path == clip.Path);
+		Assert.Equal(missing ? 0 : 1, decoded);
+	}
+
+	[Fact]
+	public void CompleteReadWithDifferentAggregate_IsNotCachedOrSettled() {
+		uint[] source = RandomBlocks(60);
+		Add("source.mp4", source);
+		var clip = Add("clip.mp4", Excerpt(source, 10, NearMissBits));
+		uint[] frames = FramesFromHalfASecondBefore(source, 11);
+		Assert.NotEqual(clip.AudioFingerprint, VDF.Core.Chromaprint.ChromaContext.AggregateSeconds(frames));
+		var first = ScanWithFrames(_ => frames);
+		Assert.Single(first.read);
+		Assert.Empty(first.engine.Duplicates);
+		Assert.Equal(Guid.Empty, clip.AudioFrameCacheId);
+		using (var store = AudioFrameStore.Open(AudioFrameStore.FilePath))
+			Assert.Equal(0, store!.Count);
+		Assert.Single(ScanWithFrames(_ => frames).read); // did not settle the old near miss
+	}
+
+	[Fact]
+	public void StoreThatCannotBeOpened_FallsBackToReadingTheClip() {
+		Directory.CreateDirectory(AudioFrameStore.FilePath); // a folder in the file's place
+		uint[] source = RandomBlocks(60);
+		Add("source.mp4", source);
+		Add("clip.mp4", VDF.Core.Chromaprint.ChromaContext.AggregateSeconds(FramesFromHalfASecondBefore(source, 11)));
+
+		var (engine, read) = ScanWithFrames(_ => FramesFromHalfASecondBefore(source, 11));
+
+		Assert.Single(read);
+		Assert.Equal(2, engine.Duplicates.Count);
 	}
 
 	[Fact]
