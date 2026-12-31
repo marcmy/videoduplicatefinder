@@ -567,9 +567,10 @@ public class PartialClipCacheTests : IDisposable {
 	}
 
 	/// <summary>
-	/// The fork waits for live workers to finish before reporting a stopped scan's terminal event.
-	/// If a caller starts another scan first, the superseded scan must not publish a terminal event,
-	/// change the new scan's partial-results flag, or clear its progress saves.
+	/// Stop cancels immediately, but the shared scan state must not be reset until
+	/// the stopped worker has finished its last save. The latest queued replacement
+	/// then runs normally; superseded scans cannot publish terminal events or clear
+	/// the replacement's progress saves.
 	/// </summary>
 	[Theory]
 	[InlineData(false)]
@@ -584,33 +585,47 @@ public class PartialClipCacheTests : IDisposable {
 			s.KeepPartialResultsOnStop = keepPartial;
 		});
 		engine.Settings.MatchingMaxDegreeOfParallelism = 1;
-		using ManualResetEventSlim oldBusy = new(), oldGoesOn = new(), newBusy = new(), newGoesOn = new();
+		var oldBusy = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+		var newBusy = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+		using ManualResetEventSlim oldGoesOn = new(), newGoesOn = new();
 		int calls = 0;
 		engine.PartialSourceDone = _ => {
 			switch (Interlocked.Increment(ref calls)) {
-				case 1: oldBusy.Set(); oldGoesOn.Wait(TimeSpan.FromSeconds(30)); break;
-				case 2: newBusy.Set(); newGoesOn.Wait(TimeSpan.FromSeconds(30)); break;
+				case 1: oldBusy.TrySetResult(); oldGoesOn.Wait(TimeSpan.FromSeconds(30)); break;
+				case 2: newBusy.TrySetResult(); newGoesOn.Wait(TimeSpan.FromSeconds(30)); break;
 			}
 		};
 		int aborted = 0, done = 0;
 		engine.ScanAborted += (_, _) => Interlocked.Increment(ref aborted);
 		engine.ScanDone += (_, _) => Interlocked.Increment(ref done);
-		Task oldScan = Task.CompletedTask, newScan = Task.CompletedTask;
+		Task oldScan = Task.CompletedTask, skippedScan = Task.CompletedTask, newScan = Task.CompletedTask;
 		try {
 			oldScan = engine.RunCompare(continuesSearch: false);
-			Assert.True(oldBusy.Wait(TimeSpan.FromSeconds(30)));
+			await oldBusy.Task.WaitAsync(TimeSpan.FromSeconds(30));
+			var oldToken = engine.cancelationTokenSource;
 			engine.Stop();
-			Assert.Equal((0, 0), (aborted, done)); // a live Stop is not a terminal event
+			Assert.True(oldToken.IsCancellationRequested);
+			Assert.Equal((0, 0), (aborted, done)); // live Stop is not a terminal event
+
+			skippedScan = engine.RunCompare(continuesSearch: false);
 			newScan = engine.RunCompare(continuesSearch: false);
-			Assert.True(newBusy.Wait(TimeSpan.FromSeconds(30)));
+			Assert.Same(oldToken, engine.cancelationTokenSource);
+			Assert.False(newScan.IsCompleted);
+			Assert.False(newBusy.Task.IsCompleted);
+			Assert.Equal(1, engine.FollowUpPassInvocations);
+			Assert.Equal((0, 0), (aborted, done));
 
 			oldGoesOn.Set();
-			// Await the old comparison's actual return, not an arbitrary delay.
 			await oldScan.WaitAsync(TimeSpan.FromSeconds(30));
-			Assert.True(File.Exists(InterruptedFile)); // it still saves what it did
-			Assert.Equal((0, 0), (aborted, done)); // the superseded scan must remain silent
+			await skippedScan.WaitAsync(TimeSpan.FromSeconds(30));
+			await newBusy.Task.WaitAsync(TimeSpan.FromSeconds(30));
+			Assert.NotSame(oldToken, engine.cancelationTokenSource);
+			Assert.False(engine.cancelationTokenSource.IsCancellationRequested);
+			Assert.True(File.Exists(InterruptedFile)); // the old pass still saved its progress
+			Assert.Equal((0, 0), (aborted, done));
 			Assert.False(engine.ResultsArePartial);
 			Assert.True(engine.IsScanRunning);
+			Assert.Equal(2, engine.FollowUpPassInvocations); // the middle request never ran
 			File.Delete(InterruptedFile);
 			engine.SaveProgress();
 			Assert.True(File.Exists(InterruptedFile), "the running scan has nothing registered to save any more");
@@ -618,12 +633,50 @@ public class PartialClipCacheTests : IDisposable {
 		finally {
 			oldGoesOn.Set();
 			newGoesOn.Set();
-			await Task.WhenAll(oldScan, newScan).WaitAsync(TimeSpan.FromSeconds(30));
+			await Task.WhenAll(oldScan, skippedScan, newScan).WaitAsync(TimeSpan.FromSeconds(30));
 		}
 		Assert.Equal((0, 1), (aborted, done));
 		Assert.False(engine.ResultsArePartial);
 		Assert.False(engine.IsScanRunning);
 		Assert.Equal(expected.result, Normalize(engine));
+	}
+
+	[Theory]
+	[InlineData(false)]
+	[InlineData(true)]
+	public async Task StopCancelsQueuedReplacementWithoutStartingIt(bool keepPartial) {
+		AddRandomLibrary(10, 14);
+		var engine = NewEngine(s => {
+			s.CustomDatabaseFolder = dbFolder;
+			s.KeepPartialResultsOnStop = keepPartial;
+		});
+		engine.Settings.MatchingMaxDegreeOfParallelism = 1;
+		var busy = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+		using ManualResetEventSlim goOn = new();
+		engine.PartialSourceDone = _ => { busy.TrySetResult(); goOn.Wait(TimeSpan.FromSeconds(30)); };
+		int aborted = 0, done = 0;
+		engine.ScanAborted += (_, _) => Interlocked.Increment(ref aborted);
+		engine.ScanDone += (_, _) => Interlocked.Increment(ref done);
+		Task oldScan = Task.CompletedTask, queued = Task.CompletedTask;
+		try {
+			oldScan = engine.RunCompare(continuesSearch: false);
+			await busy.Task.WaitAsync(TimeSpan.FromSeconds(30));
+			var oldToken = engine.cancelationTokenSource;
+			queued = engine.RunCompare(continuesSearch: false); // replaces and cancels the active scan
+			Assert.True(oldToken.IsCancellationRequested);
+			Assert.Same(oldToken, engine.cancelationTokenSource);
+			engine.Stop(); // cancel the queued request too, before it can take ownership
+			Assert.False(queued.IsCompleted);
+			Assert.Equal((0, 0), (aborted, done));
+		}
+		finally {
+			goOn.Set();
+			await Task.WhenAll(oldScan, queued).WaitAsync(TimeSpan.FromSeconds(30));
+		}
+		Assert.Equal(1, engine.FollowUpPassInvocations);
+		Assert.Equal((1, 0), (aborted, done));
+		Assert.False(engine.IsScanRunning);
+		Assert.True(File.Exists(InterruptedFile));
 	}
 
 	long PairsOfFirstSources(int count) {

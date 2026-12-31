@@ -54,6 +54,17 @@ namespace VDF.Core {
 
 		internal PauseTokenSource pauseTokenSource = new();
 		internal CancellationTokenSource cancelationTokenSource = new();
+
+		// Replacement scans cancel the current worker promptly, but cannot use
+		// the shared database, tokens, progress or results until it has retired.
+		readonly SemaphoreSlim scanOperationGate = new(1, 1);
+		readonly object scanRequestLock = new();
+		sealed class ScanRequest {
+			public bool StopRequested;
+		}
+		ScanRequest? requestedScan;
+		ScanRequest? activeScan;
+
 		internal readonly List<float> positionList = new();
 		/// <summary>
 		/// Frames per video the last scan in this process sampled. With the nested layout
@@ -112,7 +123,7 @@ namespace VDF.Core {
 				catch { /* priority is a nicety; never let it break a scan */ }
 			}
 		}
-		/// <summary>False once a scan has really ended: <see cref="Stop"/> raises ScanAborted while its threads are still finishing.</summary>
+		/// <summary>True only while an active scan owns the engine, not while a replacement is queued.</summary>
 		internal bool IsScanRunning => isScanning;
 		int scanProgressMaxValue;
 		readonly Stopwatch SearchTimer = new();
@@ -476,7 +487,71 @@ namespace VDF.Core {
 		/// concurrent <see cref="DatabaseUtils.SaveDatabase"/> calls race over the temp database
 		/// file (#803).
 		/// </param>
-		public async void StartSearch(bool searchAndCompare = true) {
+		public async void StartSearch(bool searchAndCompare = true) =>
+			await RunScanOperation(request => RunSearch(request, searchAndCompare));
+
+		/// <summary>
+		/// Serialize external search/compare requests, including the full chained search
+		/// and compare. Only the most recent queued request may start.
+		/// </summary>
+		async Task RunScanOperation(Func<ScanRequest, Task> operation) {
+			var request = new ScanRequest();
+			lock (scanRequestLock) {
+				requestedScan = request;
+				if (activeScan != null)
+					CancelRunningScan();
+			}
+			await scanOperationGate.WaitAsync();
+			try {
+				Task work;
+				lock (scanRequestLock) {
+					if (!ReferenceEquals(requestedScan, request))
+						return;
+					activeScan = request;
+					if (request.StopRequested) {
+						ScanAborted?.Invoke(this, new EventArgs());
+						return;
+					}
+					// Preparation runs synchronously up to its first await: don't let
+					// a replacement cancel the old token just before it is reset.
+					work = operation(request);
+				}
+				await work;
+			}
+			finally {
+				// The gate still belongs to this request, so no successor can have
+				// registered its checkpoint yet. Retire any registration left by
+				// an exceptional stage before releasing the gate.
+				if (ReferenceEquals(activeScan, request)) {
+					lock (checkpointLock)
+						saveStageProgress = null;
+				}
+				lock (scanRequestLock) {
+					if (ReferenceEquals(activeScan, request)) {
+						activeScan = null;
+						// A superseded operation returns without its terminal event.
+						// The next owner has not started preparation yet.
+						if (isScanning) {
+							SearchTimer.Stop();
+							ElapsedTimer.Stop();
+							isScanning = false;
+						}
+						if (!ReferenceEquals(requestedScan, request))
+							compareIsChainedToSearch = false;
+					}
+					if (ReferenceEquals(requestedScan, request))
+						requestedScan = null;
+				}
+				scanOperationGate.Release();
+			}
+		}
+
+		bool IsCurrentRequest(ScanRequest request) {
+			lock (scanRequestLock)
+				return ReferenceEquals(requestedScan, request);
+		}
+
+		async Task RunSearch(ScanRequest request, bool searchAndCompare) {
 			CancellationTokenSource? scan = null;
 			try {
 				PrepareSearch();
@@ -488,7 +563,13 @@ namespace VDF.Core {
 				Logger.Instance.Info(T("Log.BuildingFileList"));
 				await BuildFileList(scan.Token);
 				Logger.Instance.Info(T("Log.FinishedBuildingFileList", SearchTimer.StopGetElapsedAndRestart()));
-				FilesEnumerated?.Invoke(this, new EventArgs());
+				lock (scanRequestLock) {
+					if (!ReferenceEquals(requestedScan, request)) {
+						filesFoundThisScan = null;
+						return;
+					}
+					FilesEnumerated?.Invoke(this, new EventArgs());
+				}
 				// A stop during the file walk has nothing worth comparing yet: only a stop
 				// once fingerprinting has begun may finish with partial results.
 				bool fingerprintingStarted = !scan.IsCancellationRequested;
@@ -529,37 +610,46 @@ namespace VDF.Core {
 					unionEmbeddingStore?.Save(WithPathsOnMissingDrives(AllDatabasePaths(), unionEmbeddingStore.Paths));
 					SaveDatabaseChanges();
 				});
-				if (IsReplaced(scan))
-					return;
-				BuildingHashesDone?.Invoke(this, new EventArgs());
-				bool stopped = scan.IsCancellationRequested;
-				// Stopped mid-fingerprinting with partial results wanted: compare what was
-				// fingerprinted. Entries this scan never reached keep their default invalid
-				// flag and ones cut off mid-sampling fail the compare snapshot check, so the
-				// compare covers exactly the files finished so far. PrepareCompare swaps in a
-				// fresh cancellation source, so a second Stop still ends the compare.
-				bool keepPartial = ComparesAfterStoppedFingerprinting(stopped, searchAndCompare,
-					fingerprintingStarted, Settings.KeepPartialResultsOnStop);
-				if (keepPartial) {
-					ResultsArePartial = true;
-					Logger.Instance.Info("Scan stopped while fingerprinting: comparing the files fingerprinted so far.");
+				Task? compare = null;
+				lock (scanRequestLock) {
+					if (!ReferenceEquals(requestedScan, request))
+						return;
+					BuildingHashesDone?.Invoke(this, new EventArgs());
+					// A subscriber may reentrantly request another scan.
+					if (!ReferenceEquals(requestedScan, request))
+						return;
+					bool stopped = scan.IsCancellationRequested;
+					// Stopped mid-fingerprinting with partial results wanted: compare what was
+					// fingerprinted. Entries this scan never reached keep their default invalid
+					// flag and ones cut off mid-sampling fail the compare snapshot check, so the
+					// compare covers exactly the files finished so far. PrepareCompare swaps in a
+					// fresh cancellation source, so a second Stop still ends the compare.
+					bool keepPartial = ComparesAfterStoppedFingerprinting(stopped, searchAndCompare,
+						fingerprintingStarted, Settings.KeepPartialResultsOnStop);
+					if (keepPartial) {
+						ResultsArePartial = true;
+						Logger.Instance.Info("Scan stopped while fingerprinting: comparing the files fingerprinted so far.");
+					}
+					if (!stopped || keepPartial) {
+						// The chained compare is the same owner, not a new queued request.
+						if (keepPartial)
+							compare = RunCompareCore(request, continuesSearch: false, finishingStoppedScan: true);
+						else if (searchAndCompare)
+							compare = RunCompareCore(request, continuesSearch: true, finishingStoppedScan: false);
+						else
+							isScanning = false; // search-only: no StartCompare to clear it
+					}
+					else {
+						isScanning = false;
+						ScanAborted?.Invoke(this, new EventArgs());
+						Logger.Instance.Info(T("Log.ScanAborted"));
+					}
 				}
-				if (!stopped || keepPartial) {
-					if (keepPartial)
-						await RunCompare(continuesSearch: false, finishingStoppedScan: true);
-					else if (searchAndCompare)
-						await RunCompare(continuesSearch: true);
-					else
-						isScanning = false; // search-only: no StartCompare to clear it
-				}
-				else {
-					isScanning = false;
-					ScanAborted?.Invoke(this, new EventArgs());
-					Logger.Instance.Info(T("Log.ScanAborted"));
-				}
+				if (compare != null)
+					await compare;
 			}
 			catch (Exception ex) {
-				AbortScanOnError(ex, scan);
+				AbortScanOnError(ex, scan, request);
 			}
 		}
 
@@ -595,7 +685,10 @@ namespace VDF.Core {
 		/// a fresh, uncancelled token, so without this they would all run, one phase after
 		/// another, after the user pressed Stop.
 		/// </param>
-		internal async Task RunCompare(bool continuesSearch, bool finishingStoppedScan = false) {
+		internal Task RunCompare(bool continuesSearch, bool finishingStoppedScan = false) =>
+			RunScanOperation(request => RunCompareCore(request, continuesSearch, finishingStoppedScan));
+
+		async Task RunCompareCore(ScanRequest request, bool continuesSearch, bool finishingStoppedScan) {
 			CancellationTokenSource? scan = null;
 			try {
 				// Standalone compare runs (GUI compare-only rescan, CLI compare command) get
@@ -614,31 +707,35 @@ namespace VDF.Core {
 					ElapsedTimer.Start();
 				}
 				await Task.Run(PrepareCompareEntries);
-				if (IsReplaced(scan))
+				if (!IsCurrentRequest(request))
 					return;
 				Logger.Instance.Info(T("Log.ScanForDuplicates"));
 				// No token on Task.Run: each pass observes the token itself. A token here only
 				// turns a Stop landing between the guard and the start into a
 				// TaskCanceledException, which would discard results a stopped scan may keep.
 				if (!scan.IsCancellationRequested)
-					await Task.Run(ScanForDuplicates);
-				if (IsReplaced(scan))
+					await Task.Run(() => {
+						if (!scan.IsCancellationRequested)
+							ScanForDuplicates();
+					});
+				if (!IsCurrentRequest(request))
 					return;
 				if (finishingStoppedScan)
 					Logger.Instance.Info("Scan was stopped: skipping the partial-clip, AI partial and track-language passes.");
 				else
 					await RunFollowUpPasses(scan);
-				// A replacement owns the engine's results, timers, saves and terminal events.
-				// Do not apply this scan's KeepPartialResultsOnStop decision to the new scan.
-				if (IsReplaced(scan))
+				// A queued replacement has not begun mutating the engine. Do not
+				// publish a terminal event (including partial completion) for this one.
+				if (!IsCurrentRequest(request))
 					return;
-				if (scan.IsCancellationRequested) {
+				bool stoppedAfterPasses = scan.IsCancellationRequested;
+				if (stoppedAfterPasses) {
 					// The passes swallow their internal OperationCanceledExceptions, so a
 					// Stop pressed during any of them would otherwise fall through to
 					// ScanDone and present partial results as a completed scan. Either abort,
 					// or — when wanted — finish with what was found, flagged as partial.
 					if (!Settings.KeepPartialResultsOnStop) {
-						AbortScanOnError(new OperationCanceledException(), scan);
+						AbortScanOnError(new OperationCanceledException(), scan, request);
 						return;
 					}
 					ResultsArePartial = true;
@@ -654,12 +751,25 @@ namespace VDF.Core {
 				// Save before signaling completion — see the matching comments in StartSearch.
 				lock (checkpointLock)
 					SaveDatabaseChanges();
-				isScanning = false;
-				ScanDone?.Invoke(this, new EventArgs());
-				Logger.Instance.Info(ResultsArePartial ? "Scan stopped early: showing partial results." : T("Log.ScanDone"));
+				lock (scanRequestLock) {
+					if (!ReferenceEquals(requestedScan, request))
+						return;
+					// Stop can arrive while final grouping or the last save runs.
+					// It still has to be reflected in the one terminal event.
+					if (!stoppedAfterPasses && scan.IsCancellationRequested) {
+						if (!Settings.KeepPartialResultsOnStop) {
+							AbortScanOnError(new OperationCanceledException(), scan, request);
+							return;
+						}
+						ResultsArePartial = true;
+					}
+					isScanning = false;
+					ScanDone?.Invoke(this, new EventArgs());
+					Logger.Instance.Info(ResultsArePartial ? "Scan stopped early: showing partial results." : T("Log.ScanDone"));
+				}
 			}
 			catch (Exception ex) {
-				AbortScanOnError(ex, scan);
+				AbortScanOnError(ex, scan, request);
 			}
 		}
 
@@ -688,10 +798,8 @@ namespace VDF.Core {
 		}
 
 		/// <summary>
-		/// Whether another scan has started since <paramref name="scan"/> did. A caller may start a new
-		/// scan while the stopped one's threads are still finishing. What is shared belongs to the new one
-		/// from then on: its state, its saves, its results
-		/// and the events that tell how it ends.
+		/// Whether a method's captured source was replaced. External scan requests now
+		/// serialize their worker lifetimes; this also protects direct stage callers.
 		/// </summary>
 		bool IsReplaced(CancellationTokenSource? scan) => scan != null && !ReferenceEquals(scan, cancelationTokenSource);
 
@@ -708,7 +816,8 @@ namespace VDF.Core {
 		/// a stage registered or changed, which none does before the database is loaded.
 		/// </summary>
 		/// <param name="scan">The cancel source of the scan that ends, null when it did not get that far.</param>
-		void AbortScanOnError(Exception ex, CancellationTokenSource? scan) {
+		/// <param name="request">The external operation that owns the engine until all workers return.</param>
+		void AbortScanOnError(Exception ex, CancellationTokenSource? scan, ScanRequest request) {
 			if (IsReplaced(scan)) {
 				if (ex is not OperationCanceledException)
 					Logger.Instance.Error($"The scan stopped before this one ended with an error: {ex}");
@@ -727,8 +836,12 @@ namespace VDF.Core {
 			// Before anyone hears of the end: the CLI exits the process on it.
 			SaveProgress();
 			saveStageProgress = null;
-			isScanning = false;
-			ScanAborted?.Invoke(this, new EventArgs());
+			lock (scanRequestLock) {
+				if (!ReferenceEquals(requestedScan, request))
+					return;
+				isScanning = false;
+				ScanAborted?.Invoke(this, new EventArgs());
+			}
 		}
 
 		void PrepareSearch() {
@@ -4289,25 +4402,31 @@ namespace VDF.Core {
 			pauseTokenSource.IsPaused = false;
 		}
 
+		void CancelRunningScan() {
+			if (!isScanning)
+				return;
+			cancelationTokenSource.Cancel();
+			// Cancel before resuming: workers parked in WaitWhilePaused observe the
+			// cancelled token and throw instead of waking up and fully processing one
+			// more file with a dead token.
+			if (pauseTokenSource.IsPaused)
+				Resume();
+		}
+
 		public void Stop() {
 			Logger.Instance.Info("Scan stopped by user");
-			if (isScanning) {
-				cancelationTokenSource.Cancel();
-				// Cancel before resuming: workers parked in WaitWhilePaused observe the
-				// cancelled token and throw instead of waking up and fully processing one
-				// more file each (with a dead token that would poison its results).
-				if (pauseTokenSource.IsPaused)
-					Resume();
+			lock (scanRequestLock) {
+				// Stop while a replacement is queued cancels that request as well.
+				// Its one terminal event is emitted after the predecessor retires.
+				if (requestedScan != null && !ReferenceEquals(requestedScan, activeScan))
+					requestedScan.StopRequested = true;
+				if (isScanning)
+					CancelRunningScan();
+				else if (requestedScan == null)
+					// No scan task is alive to observe cancellation (#821). Tell a
+					// frontend that still believes a scan is running it can reset.
+					ScanAborted?.Invoke(this, new EventArgs());
 			}
-			else
-				// No scan task is alive to observe the cancellation, so nothing would ever
-				// raise ScanAborted. A frontend that still believes a scan is running (its
-				// Stop was clickable) would otherwise wait on its busy overlay forever (#821)
-				// — tell it the scan is over so it can reset. (This else once drifted onto
-				// the pause check, raising ScanAborted on every unpaused Stop of a LIVE scan:
-				// the UI reset while workers were still winding down, and a stop that keeps
-				// partial results would have been reported as aborted before its ScanDone.)
-				ScanAborted?.Invoke(this, new EventArgs());
 		}
 	}
 }
