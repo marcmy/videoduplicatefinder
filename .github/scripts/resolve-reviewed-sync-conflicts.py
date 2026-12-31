@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Apply reviewed merge resolutions only to their exact pair of Git input blobs."""
 
+import argparse
 import hashlib
 import json
 from pathlib import Path
@@ -44,6 +45,25 @@ def render_resolution(text, rule, root):
     return result
 
 
+def take_side(root, side, path):
+    """Take an explicitly authorized side only when that stage exists.
+
+    A modify/delete or rename conflict without the requested stage remains
+    unmerged so the refresh can open its ordinary review pull request.
+    """
+    if side not in ("ours", "theirs"):
+        raise ValueError(f"Unsupported conflict side: {side}")
+    git = ["git", "-C", str(Path(root).resolve())]
+    stage = "2" if side == "ours" else "3"
+    if subprocess.run(git + ["cat-file", "-e", f":{stage}:{path}"],
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+        print(f"Leaving conflict without {side} stage for manual review: {path}")
+        return False
+    subprocess.run(git + ["checkout", f"--{side}", "--", path], check=True)
+    subprocess.run(git + ["add", "--", path], check=True)
+    return True
+
+
 def resolve(root):
     root = Path(root).resolve()
     rules = json.loads((root / ".github/sync-resolutions/net11.json").read_text())
@@ -73,4 +93,16 @@ def resolve(root):
 
 
 if __name__ == "__main__":
-    resolve(Path(__file__).resolve().parents[2])
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--take-side", choices=("ours", "theirs"))
+    parser.add_argument("path", nargs="?")
+    args = parser.parse_args()
+    root = Path(__file__).resolve().parents[2]
+    if args.take_side:
+        if args.path is None:
+            parser.error("--take-side requires a conflict path")
+        take_side(root, args.take_side, args.path)
+    elif args.path is not None:
+        parser.error("path requires --take-side")
+    else:
+        resolve(root)

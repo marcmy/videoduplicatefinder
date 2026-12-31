@@ -93,8 +93,7 @@ jobs:
 
             if grep -Fxq 'README.md' <<< "$conflicted_files"; then
               echo 'Keeping origin/master README.md'
-              git checkout --theirs -- README.md
-              git add README.md
+              python .github/scripts/resolve-reviewed-sync-conflicts.py --take-side theirs README.md
             fi
 
             # These shells and tests contain no perf acceleration logic; master is authoritative.
@@ -106,21 +105,18 @@ jobs:
               'VDF.GUI.Tests/FolderCountingServiceTests.cs'; do
               if grep -Fxq "$file" <<< "$conflicted_files"; then
                 echo "Taking origin/master version for $file"
-                git checkout --theirs -- "$file"
-                git add "$file"
+                python .github/scripts/resolve-reviewed-sync-conflicts.py --take-side theirs "$file"
               fi
             done
 
             if grep -Fxq 'VDF.Core/FFTools/FfmpegEngine.cs' <<< "$conflicted_files"; then
               echo 'Keeping perf FfmpegEngine.cs; compatibility partials/reconciliation carry upstream contracts'
-              git checkout --ours -- VDF.Core/FFTools/FfmpegEngine.cs
-              git add VDF.Core/FFTools/FfmpegEngine.cs
+              python .github/scripts/resolve-reviewed-sync-conflicts.py --take-side ours VDF.Core/FFTools/FfmpegEngine.cs
             fi
 
             if grep -Fxq 'VDF.Core/FFTools/FFmpegNative/VideoStreamDecoder.cs' <<< "$conflicted_files"; then
               echo 'Keeping perf VideoStreamDecoder.cs; reconciliation carries upstream decoder contracts'
-              git checkout --ours -- VDF.Core/FFTools/FFmpegNative/VideoStreamDecoder.cs
-              git add VDF.Core/FFTools/FFmpegNative/VideoStreamDecoder.cs
+              python .github/scripts/resolve-reviewed-sync-conflicts.py --take-side ours VDF.Core/FFTools/FFmpegNative/VideoStreamDecoder.cs
             fi
 
             # The perf branch intentionally owns FFmpeg native-loader behavior here:
@@ -129,8 +125,7 @@ jobs:
             # resolver changes can conflict textually without superseding that logic.
             if grep -Fxq 'VDF.Core/FFTools/FFmpegNative/FFmpegHelper.cs' <<< "$conflicted_files"; then
               echo 'Keeping perf FFmpegHelper.cs; perf native-loader semantics are authoritative'
-              git checkout --ours -- VDF.Core/FFTools/FFmpegNative/FFmpegHelper.cs
-              git add VDF.Core/FFTools/FFmpegNative/FFmpegHelper.cs
+              python .github/scripts/resolve-reviewed-sync-conflicts.py --take-side ours VDF.Core/FFTools/FFmpegNative/FFmpegHelper.cs
             fi
 
             # Apply only the exact blob pairs and output hashes reviewed for this migration.
