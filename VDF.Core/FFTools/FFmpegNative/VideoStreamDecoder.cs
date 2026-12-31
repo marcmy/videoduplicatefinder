@@ -1,4 +1,4 @@
-﻿// /*
+// /*
 //     Copyright (C) 2026 0x90d
 //     This file is part of VideoDuplicateFinder
 //     VideoDuplicateFinder is free software: you can redistribute it and/or modify
@@ -64,7 +64,7 @@ namespace VDF.Core.FFTools.FFmpegNative {
 
 			// Set up an interrupt callback so FFmpeg aborts blocking I/O when the
 			// timeout expires.  This lets Dispose() run normally and release the
-			// file handle â€” unlike killing a thread, which would leak it.
+			// file handle — unlike killing a thread, which would leak it.
 			// A stall budget per I/O operation, with a separate upper bound per position.
 			_timeoutTicks = (long)(timeoutMs / 1000.0 * Stopwatch.Frequency);
 			_positionTimeoutTicks = (long)(positionTimeoutMs / 1000.0 * Stopwatch.Frequency);
@@ -107,7 +107,7 @@ namespace VDF.Core.FFTools.FFmpegNative {
 			if (FrameSize.Width <= 0 || FrameSize.Height <= 0)
 				throw new FFInvalidExitCodeException($"Invalid frame dimensions {FrameSize.Width}x{FrameSize.Height}.");
 			// For HW decode we intentionally defer the source pixel format until the
-			// first frame has been downloaded with av_hwframe_transfer_data â€” only then
+			// first frame has been downloaded with av_hwframe_transfer_data — only then
 			// do we know the real sw_format (e.g. P010LE for 10-bit HEVC vs NV12 for
 			// 8-bit). Guessing before decode breaks 10-bit content.
 			PixelFormat = HWDeviceType == AVHWDeviceType.AV_HWDEVICE_TYPE_NONE
@@ -436,8 +436,8 @@ namespace VDF.Core.FFTools.FFmpegNative {
 
 		/// <summary>
 		/// FFmpeg's DXVA2/D3D11VA hwaccel accepts H.264 only as Constrained Baseline, Main or High
-		/// and rejects plain Baseline (constraint_set1 = 0) â€” the profile many phone and hardware
-		/// encoders write â€” so those files failed hwaccel setup and silently decoded on the CPU.
+		/// and rejects plain Baseline (constraint_set1 = 0) — the profile many phone and hardware
+		/// encoders write — so those files failed hwaccel setup and silently decoded on the CPU.
 		/// The features that distinguish plain Baseline (FMO, ASO, redundant slices) are virtually
 		/// never used outside conformance streams; GPU decode of such files is bit-identical to
 		/// the software decoder. Extended profile and other codecs keep the strict check.
@@ -465,7 +465,7 @@ namespace VDF.Core.FFTools.FFmpegNative {
 		/// is decoded (often 100+ frames per sample). A non-reference frame whose timestamp
 		/// is before the target can never be returned (only frames at/after the target are)
 		/// and no other frame depends on it, so the decoder may skip it outright. This is
-		/// lossless â€” the returned frame is identical â€” and with a typical B-frame GOP it
+		/// lossless — the returned frame is identical — and with a typical B-frame GOP it
 		/// removes a large share of the decode work on both hardware and CPU decoders.
 		/// Packets at/after the target (or without a timestamp) are always fully decoded.
 		/// </summary>
