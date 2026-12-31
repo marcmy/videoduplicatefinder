@@ -588,12 +588,17 @@ public class PartialClipCacheTests : IDisposable {
 		var oldBusy = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 		var newBusy = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 		using ManualResetEventSlim oldGoesOn = new(), newGoesOn = new();
-		int calls = 0;
-		engine.PartialSourceDone = _ => {
-			switch (Interlocked.Increment(ref calls)) {
-				case 1: oldBusy.TrySetResult(); oldGoesOn.Wait(TimeSpan.FromSeconds(30)); break;
-				case 2: newBusy.TrySetResult(); newGoesOn.Wait(TimeSpan.FromSeconds(30)); break;
+		int oldSource = -1;
+		engine.PartialSourceDone = i => {
+			if (Interlocked.CompareExchange(ref oldSource, i, -1) == -1) {
+				oldBusy.TrySetResult();
+				oldGoesOn.Wait(TimeSpan.FromSeconds(30));
 			}
+			// The replacement can load the predecessor's saved row. The cache
+			// intentionally does not write when no new source has finished, so
+			// block at the first row that was NOT already settled by the old scan.
+			else if (i != Volatile.Read(ref oldSource) && newBusy.TrySetResult())
+				newGoesOn.Wait(TimeSpan.FromSeconds(30));
 		};
 		int aborted = 0, done = 0;
 		engine.ScanAborted += (_, _) => Interlocked.Increment(ref aborted);
